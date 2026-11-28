@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v2.0.1) to publish downloadable Windows binaries'
+        description: 'Optional GitHub Release tag (e.g. v2.0.2) to publish downloadable Windows binaries'
         required: false
         default: ''
 
@@ -42,9 +42,9 @@ jobs:
           }
 
       - name: Build Universal Static RotorCuda-PRO.exe, BinSort.exe, Portable ZIP & Setup.exe
-        shell: cmd
+        shell: pwsh
         run: |
-          call windows\build_windows.bat
+          & .\windows\build_windows.ps1
 
       - name: Run Windows Smoke & Crypto Self-Tests
         shell: pwsh

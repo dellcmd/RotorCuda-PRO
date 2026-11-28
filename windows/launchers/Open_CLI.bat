@@ -1,8 +1,8 @@
 @echo off
-title RotorCuda-PRO v2.0 — Windows Command Prompt
+title RotorCuda-PRO v2.0 - Windows Command Prompt
 cd /d "%~dp0"
 echo ==============================================================================
-echo   RotorCuda-PRO v2.0 — Windows x64 Ready-to-Run CLI
+echo   RotorCuda-PRO v2.0 - Windows x64 Ready-to-Run CLI
 echo ==============================================================================
 echo   Quick Single-Line Examples:
 echo     RotorCuda-PRO.exe -l
@@ -12,4 +12,3 @@ echo     RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m addresses --coin BTC -o 
 echo ==============================================================================
 echo.
 cmd /k
-

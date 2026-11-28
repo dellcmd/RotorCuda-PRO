@@ -19,6 +19,10 @@
 #include <immintrin.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef WIN64
+#include <intrin.h>
+#include <stdlib.h>
+#endif
 
 namespace _sha256sse
 {
