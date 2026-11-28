@@ -27,8 +27,14 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     if (-not (Test-Path $vcvars)) {
         throw "vcvars64.bat not found at $vcvars"
     }
-    Write-Host "[*] Loading MSVC x64 environment from: $vsPath"
-    $envDump = cmd /c "`"$vcvars`" >nul && set"
+    $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
+    $vcvarsExtra = ""
+    if (Test-Path $msvcRoot) {
+        $compat144 = Get-ChildItem -Path $msvcRoot -Directory | Where-Object { $_.Name -like "14.4*" } | Sort-Object Name -Descending | Select-Object -First 1
+        if ($compat144) { $vcvarsExtra = " -vcvars_ver=$($compat144.Name)" }
+    }
+    Write-Host "[*] Loading MSVC x64 environment from: $vsPath$vcvarsExtra"
+    $envDump = cmd /c "`"$vcvars`"$vcvarsExtra >nul && set"
     foreach ($line in $envDump) {
         if ($line -match '^([^=]+)=(.*)$') {
             [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
@@ -80,6 +86,9 @@ if ($nvccVersionOut -match 'release 12\.[89]|release 13\.') {
 
 if (Test-Path "obj_win") { Remove-Item -Recurse -Force "obj_win" }
 New-Item -ItemType Directory -Path "obj_win" | Out-Null
+
+# Native compilers write diagnostics/ptxas info to stderr; handle exit codes explicitly
+$ErrorActionPreference = "Continue"
 
 # Step 1: Compile CUDA Kernel
 Write-Host ""

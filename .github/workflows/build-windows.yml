@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   build-windows-x64:
-    runs-on: windows-latest
+    # Pin windows-2022 (Visual Studio 2022 / MSVC 14.4x) — officially supported by CUDA 12.6
+    # (windows-latest / VS 18 MSVC 14.52 triggers cudafe++ 0xC0000005 access violation)
+    runs-on: windows-2022
 
     steps:
       - name: Checkout RotorCuda-PRO
