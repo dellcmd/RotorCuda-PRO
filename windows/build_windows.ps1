@@ -174,6 +174,7 @@ New-Item -ItemType Directory -Path $distBinSort -Force | Out-Null
 Copy-Item -Force "RotorCuda-PRO.exe" $distDir
 Copy-Item -Force "supervisor.py" $distDir
 Copy-Item -Force "README.md" $distDir
+Copy-Item -Force "WINDOWS_GUIDE.md" $distDir
 Copy-Item -Force "LICENSE" $distDir
 Copy-Item -Force "windows\launchers\*.bat" $distDir
 

@@ -4,7 +4,8 @@
 
 ### High-Performance CUDA Bitcoin & Multi-Target Keyspace Engine (`secp256k1` + `Hash160`) with Zero-Spill PTX Arithmetic, 32-Bit `InvModP`, 7-Round RIPEMD-160 Early Exit, Multi-Address `BinSort` & Persistent Auto-Mode
 
-[![OS: Linux & Windows](https://img.shields.io/badge/OS-Linux%20x86__64%20%7C%20Windows%207%2F8%2F10%2F11%20x64-FCC624?style=for-the-badge&logo=windows&logoColor=black)](#operating-system--prerequisites)
+[![Linux](https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20%7C%20Pop!__OS%20(x86__64)-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#build-instructions)
+[![Windows](https://img.shields.io/badge/Windows-7%20%7C%208%20%7C%2010%20%7C%2011%20(x64%20Installer%20%2B%20Portable)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](WINDOWS_GUIDE.md)
 [![CUDA](https://img.shields.io/badge/CUDA-12.4%2B-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![Arch](https://img.shields.io/badge/GPU-sm__52%20to%20sm__120-2ea44f?style=for-the-badge)](#build-instructions)
 [![Speed](https://img.shields.io/badge/RTX%204060-1.24%20Gk%2Fs%2024%2F7%20%7C%201.61%20Gk%2Fs%20Peak-FFD33D?style=for-the-badge)](#benchmarks)
@@ -14,24 +15,24 @@
 </div>
 
 > [!NOTE]
-> **Supported Operating Systems:**
-> - **Linux `x86_64`** (`Ubuntu 22.04 / 24.04`, `Debian`, `Pop!_OS`) with `NVIDIA CUDA Toolkit 12.4+` & `g++-12` (zero external `libgmp` dependency).
-> - **Windows `x64` (`Windows 7 SP1 / 8 / 8.1 / 10 / 11`)** — standalone static builds (`/MT` + `cudart_static.lib`, zero DLLs needed) with **Inno Setup Installer (`Setup.exe`)**, **Portable `.zip`**, 1-click `.bat` launchers, `BinSort.exe`, and automated GitHub Actions release builds (`windows/build_windows.bat` + `.github/workflows/build-windows.yml`). *(CUDA 12.x GPU mode requires Windows 10/11 with NVIDIA Driver 525+; CPU mode & `BinSort.exe` run on all 64-bit Windows 7–11).*
+> **Supported Operating Systems (`Windows & Linux`):**
+> - **Windows `x64` (`Windows 7 SP1 / 8 / 8.1 / 10 / 11`):** Ready-to-install **`Setup.exe`** & **`Portable.zip`** in **[Releases](https://github.com/dellcmd/RotorCuda-PRO/releases)** (static `/MT` + `cudart_static.lib`, zero DLLs needed) — see quick commands below or the full **[Windows Guide (`WINDOWS_GUIDE.md`)](WINDOWS_GUIDE.md)**.
+> - **Linux `x86_64` (`Ubuntu / Debian / Pop!_OS`):** Native build via `Makefile` with `NVIDIA CUDA Toolkit 12.4+` & `g++-12` (zero external `libgmp` dependency).
 
 ---
 
 ## Essential Sections
 
-- 🌐 **[Operating System & Prerequisites](#operating-system--prerequisites)**
+- 🪟 **[Windows Quick Start & Full Guide (`WINDOWS_GUIDE.md`)](#windows-quick-start)**
+- 🐧 **[Linux Build Instructions & Makefile Tuning](#build-instructions)**
 - 🚀 **[Key Enhancements & All Additions](#key-enhancements)**
 - 📊 **[Speed Benchmarks](#benchmarks)**
 - 📸 **[Live Build & Runtime Screenshots](#screenshots)**
 - 🔑 **[Practical Key Discovery Examples (Verified)](#practical-key-discovery-examples)**
 - 📦 **[Multi-Address Mode & BinSort Utility](#multi-address-mode--binsort-utility)**
-- 🛠️ **[Build Instructions & Makefile Tuning](#build-instructions)**
 - 📋 **[Command Reference Tables](#command-reference-table)**
 - 🛡️ **[Supervisor Options (`supervisor.py`)](#supervisor-options)**
-- 💻 **[Single-Line Run Commands](#detailed-command-guide)**
+- 💻 **[Single-Line Run Commands (Linux)](#detailed-command-guide)**
 - ❤️ **[Support Developer, Donation & Contact](#support-development)**
 
 ---
@@ -180,18 +181,26 @@ PubK (HEX): 02F253D0A2720C74BEE38E40515250EEEB05B3854862EC2B956EE61AFF25FB1CD0
 
 ---
 
-## Operating System & Prerequisites
+## Windows Quick Start
 
-### Windows x64 Ready-to-Run Installer & Portable Build (`Windows 7 / 8 / 10 / 11`)
+Download **`RotorCuda-PRO-v2.0-Windows-x64-Setup.exe`** (Installer) or **`Portable.zip`** from **[Releases](https://github.com/dellcmd/RotorCuda-PRO/releases)** (zero DLLs needed — double-click `Start_Puzzle71_AutoMode.bat` or run directly in `CMD`):
 
-- **Option 1 — Direct Download (No Compilation Needed):** Download `RotorCuda-PRO-v2.0-Windows-x64-Setup.exe` (Windows Installer with Start Menu, Desktop shortcuts & optional `PATH` integration) or `RotorCuda-PRO-v2.0-Windows-x64-Portable.zip` directly from the repository **[Releases](https://github.com/dellcmd/RotorCuda-PRO/releases)** / **[Actions](https://github.com/dellcmd/RotorCuda-PRO/actions)** page.
-- **Option 2 — One-Click Local Windows Build:** With Visual Studio 2019/2022 (`Desktop development with C++`) and NVIDIA CUDA Toolkit 12.x installed, run:
 ```bat
-windows\build_windows.bat
-```
-- **Included Ready-to-Click Windows Launchers (`windows/launchers/`):** `Start_Puzzle71_AutoMode.bat`, `Start_MultiAddress_BinSort.bat`, `Check_GPU_And_Benchmark.bat`, and `Open_CLI.bat`. Static `/MT` + `cudart_static.lib` linkage ensures zero missing DLLs (`VCRUNTIME140.dll`, `cudart64_*.dll`, `gmp.dll`).
+REM 1. Check NVIDIA GPU & self-test
+RotorCuda-PRO.exe -l && RotorCuda-PRO.exe -c
 
-### Build Instructions (Linux `x86_64`)
+REM 2. Start 24/7 Persistent Auto-Mode (Puzzle 71)
+RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+
+REM 3. Multi-Address mode (sort first with BinSort.exe 20)
+BinSort\BinSort.exe 20 targets_raw.bin targets_sorted.bin && RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m addresses --coin BTC -o Found_Multi.txt --range 400000000000000000:4000000000ffffffff -i targets_sorted.bin
+```
+
+> 👉 **Full Windows Documentation (Launchers, Supervisor Thermal Guard, Multi-GPU, CPU Mode, Local Build & Troubleshooting):** **[`WINDOWS_GUIDE.md`](WINDOWS_GUIDE.md)**
+
+---
+
+## Build Instructions
 
 #### Prerequisites (`Ubuntu / Debian / Pop!_OS Linux x86_64`)
 ```bash

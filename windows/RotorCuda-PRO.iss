@@ -46,6 +46,7 @@ Name: "addtopath"; Description: "Add RotorCuda-PRO and BinSort to Windows PATH (
 Source: "..\dist\RotorCuda-PRO-Windows-x64\RotorCuda-PRO.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\RotorCuda-PRO-Windows-x64\supervisor.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\RotorCuda-PRO-Windows-x64\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\RotorCuda-PRO-Windows-x64\WINDOWS_GUIDE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\RotorCuda-PRO-Windows-x64\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\RotorCuda-PRO-Windows-x64\*.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\RotorCuda-PRO-Windows-x64\BinSort\*"; DestDir: "{app}\BinSort"; Flags: ignoreversion recursesubdirs createallsubdirs
