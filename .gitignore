@@ -1,0 +1,32 @@
+# Build artifacts & binaries
+obj/
+*.o
+*.d
+RotorCuda-PRO
+Rotor
+*.exe
+
+# Runtime progress, history & recovered keys (NEVER commit private search data!)
+smart_history.db
+smart_history.db.*
+resume.state
+resume.state.*
+Found.txt
+found.txt
+FOUND.TXT
+Rotor-Cuda_START.bat
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Backups, temp & local notes
+*.bak
+*.bak*
+*~
+.DS_Store
+DOCS_AR.md
+DOCS_EN.md
+GITHUB_UPLOAD*.md
