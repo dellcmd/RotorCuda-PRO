@@ -17,6 +17,10 @@
 
 #include <string.h>
 #include "sha512.h"
+#ifdef WIN64
+#include <intrin.h>
+#include <stdlib.h>
+#endif
 
 #define BSWAP
 #define SHA512_BLOCK_SIZE       128

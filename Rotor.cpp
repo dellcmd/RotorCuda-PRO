@@ -17,7 +17,7 @@
 #include <csignal>
 #include <stdlib.h>
 
-extern volatile sig_atomic_t gThermalPauseRequested;
+extern volatile int gThermalPauseRequested;
 #include <stdio.h>
 #include <stdio.h>
 #include <time.h>
@@ -63,6 +63,9 @@ Rotor::Rotor(const std::string& inputFile, int compMode, int searchMode, int coi
 
 	secp = new Secp256K1();
 	secp->Init();
+#ifdef WIN64
+	ghMutex = CreateMutex(NULL, FALSE, NULL);
+#endif
 
 	// load file
 	FILE* wfd;
@@ -176,6 +179,9 @@ Rotor::Rotor(const std::vector<unsigned char>& hashORxpoint, int compMode, int s
 	this->nbit2 = nbit2;
 	secp = new Secp256K1();
 	secp->Init();
+#ifdef WIN64
+	ghMutex = CreateMutex(NULL, FALSE, NULL);
+#endif
 
 	if (this->searchMode == (int)SEARCH_MODE_SA) {
 		assert(hashORxpoint.size() == 20);
@@ -319,6 +325,10 @@ Rotor::~Rotor()
 		delete bloom;
 	if (DATA)
 		free(DATA);
+#ifdef WIN64
+	if (ghMutex)
+		CloseHandle(ghMutex);
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -1468,6 +1478,13 @@ bool Rotor::RunPersistentGPUAuto(
 			g->deviceName.c_str(), g->GetGroupSize(), (unsigned long long)ctxs[gi].stepSize);
 	}
 
+#ifdef WIN64
+	// Named Win32 Event allows supervisor.py on Windows to trigger non-destructive thermal cooldown (0% lost progress)
+	char coolEvtName[128];
+	snprintf(coolEvtName, sizeof(coolEvtName), "Local\\RotorCudaPRO_Cooldown_%lu", (unsigned long)GetCurrentProcessId());
+	HANDLE hCoolEvt = CreateEventA(NULL, FALSE, FALSE, coolEvtName);
+#endif
+
 	uint64_t totalSessionKeys = 0;
 	double sessionStart = Timer::get_tick();
 	bool anyFound = false;
@@ -1605,7 +1622,12 @@ bool Rotor::RunPersistentGPUAuto(
 					break;
 				}
 
-				// Non-destructive thermal pause (SIGUSR1): cools GPU without losing batch progress!
+				// Non-destructive thermal pause (SIGUSR1 on Linux / Win32 Event on Windows): cools GPU without losing batch progress!
+#ifdef WIN64
+				if (gi == 0 && hCoolEvt && WaitForSingleObject(hCoolEvt, 0) == WAIT_OBJECT_0) {
+					gThermalPauseRequested = 1;
+				}
+#endif
 				if (gThermalPauseRequested && !should_exit) {
 					c.g->Sync();
 					if (gi == 0) {
@@ -1661,6 +1683,9 @@ bool Rotor::RunPersistentGPUAuto(
 		delete[] ctxs[gi].p;
 		delete ctxs[gi].g;
 	}
+#ifdef WIN64
+	if (hCoolEvt) CloseHandle(hCoolEvt);
+#endif
 	return anyFound;
 #endif
 }
@@ -1782,7 +1807,7 @@ void Rotor::Search(int nbThread, std::vector<int> gpuId, std::vector<int> gridSi
 #ifdef WIN64
 		DWORD thread_id;
 		CreateThread(NULL, 0, _FindKeyCPU, (void*)(params + i), 0, &thread_id);
-		ghMutex = CreateMutex(NULL, FALSE, NULL);
+		if (!ghMutex) ghMutex = CreateMutex(NULL, FALSE, NULL);
 #else
 		pthread_t thread_id;
 		pthread_create(&thread_id, NULL, &_FindKeyCPU, (void*)(params + i));

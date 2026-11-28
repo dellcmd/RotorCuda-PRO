@@ -8,6 +8,9 @@
 #include "Bloom.h"
 #include "GPU/GPUEngine.h"
 #ifdef WIN64
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Windows.h>
 #else
 #include <pthread.h>

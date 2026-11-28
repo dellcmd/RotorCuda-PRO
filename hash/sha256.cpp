@@ -17,6 +17,10 @@
 
 #include <string.h>
 #include "sha256.h"
+#ifdef WIN64
+#include <intrin.h>
+#include <stdlib.h>
+#endif
 
 #define BSWAP
 

@@ -11,10 +11,71 @@
 #include <cstdlib>
 #include <ctime>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <cstdio>
+#ifdef WIN64
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#include <io.h>
+#include <intrin.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace std;
+
+static inline int portable_popcount64(unsigned long long x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    return (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+#endif
+}
+
+static inline int portable_clz64(unsigned long long x) {
+    if (x == 0ULL) return 64;
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(x);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return (int)(63UL - idx);
+#else
+    int n = 0;
+    while ((x & (1ULL << 63)) == 0ULL) { x <<= 1; n++; }
+    return n;
+#endif
+}
+
+static inline unsigned int portable_getpid() {
+#ifdef WIN64
+    return (unsigned int)_getpid();
+#else
+    return (unsigned int)getpid();
+#endif
+}
+
+static inline void portable_fsync(FILE* fp) {
+    if (!fp) return;
+    fflush(fp);
+#ifdef WIN64
+    _commit(_fileno(fp));
+#else
+    fsync(fileno(fp));
+#endif
+}
+
+static inline void atomic_replace_file(const string& tmp, const string& dst) {
+#ifdef WIN64
+    MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    ::rename(tmp.c_str(), dst.c_str());
+#endif
+}
 
 static const vector<string> FOUND_FILES = {"FOUND.TXT", "found.txt", "Found.txt"};
 
@@ -121,7 +182,7 @@ static inline bool is_prefix_likely(unsigned long long val,
             // Reconstruct original value (fast bit-pack from nibbles)
             unsigned long long orig = 0;
             for (int i = 0; i < prefixLen; ++i) orig = (orig << 4) | nib[i];
-            int pop = __builtin_popcountll(orig & randBitMask);
+            int pop = portable_popcount64(orig & randBitMask);
             if (pop < minPop || pop > maxPop) return false;
         }
     }
@@ -222,7 +283,7 @@ public:
     {
         // Seed MT19937-64 with high-entropy OS randomness
         random_device rd;
-        seed_seq ss{rd(), rd(), rd(), rd(), (unsigned int)time(nullptr), (unsigned int)getpid()};
+        seed_seq ss{rd(), rd(), rd(), rd(), (unsigned int)time(nullptr), portable_getpid()};
         rng.seed(ss);
 
         // Compute effective inner bounds after skipping extreme edge margins
@@ -238,9 +299,9 @@ public:
         // Compute varying bits mask between effMin and effMax for Hamming weight filter
         unsigned long long diff = globalMin ^ globalMax;
         int highDiffBit = 0;
-        if (diff > 0) highDiffBit = 64 - __builtin_clzll(diff);
+        if (diff > 0) highDiffBit = 64 - portable_clz64(diff);
         randBitMask = (highDiffBit >= 64) ? ~0ULL : ((1ULL << highDiffBit) - 1ULL);
-        int randBits = __builtin_popcountll(randBitMask);
+        int randBits = portable_popcount64(randBitMask);
         double mu = 0.5 * (double)randBits;
         double sigma = 0.5 * sqrt((double)randBits);
         minPop = max(0, (int)floor(mu - 2.2 * sigma));
@@ -270,7 +331,7 @@ public:
                intervals.size(), get_progress(), gaps.size());
         printf("  [*] Effective prefix range: %s -> %s (Varying bits: %d, Hamming window: [%d..%d])\n",
                u64_to_hex(effMin, prefixLen).c_str(), u64_to_hex(effMax, prefixLen).c_str(),
-               __builtin_popcountll(randBitMask), minPop, maxPop);
+               portable_popcount64(randBitMask), minPop, maxPop);
     }
 
     // Fast O(1) append after each completed batch; full atomic compact every 50 batches or on exit
@@ -304,10 +365,9 @@ public:
         for (const auto& iv : intervals) {
             fprintf(fp, "%0*llx,%0*llx\n", prefixLen, iv.first, prefixLen, iv.second);
         }
-        fflush(fp);
-        fsync(fileno(fp));
+        portable_fsync(fp);
         fclose(fp);
-        ::rename(tmp.c_str(), filepath.c_str());
+        atomic_replace_file(tmp, filepath);
         pendingAppends = 0;
     }
 
@@ -401,9 +461,9 @@ public:
         FILE* fp = fopen(tmp.c_str(), "w");
         if (fp) {
             fprintf(fp, "%llu,%llu\n", s, e);
-            fflush(fp);
+            portable_fsync(fp);
             fclose(fp);
-            ::rename(tmp.c_str(), filepath.c_str());
+            atomic_replace_file(tmp, filepath);
         }
     }
 

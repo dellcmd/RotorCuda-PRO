@@ -22,6 +22,9 @@
 #include <string>
 #include <cstdint>
 #ifdef WIN64
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 

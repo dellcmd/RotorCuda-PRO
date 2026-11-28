@@ -1,0 +1,94 @@
+name: Build & Release Windows x64 (Setup Installer + Portable ZIP)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v2.0.1) to publish downloadable Windows binaries'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout RotorCuda-PRO
+        uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.6 (nvcc + static cudart)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc", "cudart"]'
+          method: 'network'
+
+      - name: Setup Visual Studio 2022 x64 MSVC Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Inno Setup 6 is Available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Universal Static RotorCuda-PRO.exe, BinSort.exe, Portable ZIP & Setup.exe
+        shell: cmd
+        run: |
+          call windows\build_windows.bat
+
+      - name: Run Windows Smoke & Crypto Self-Tests
+        shell: pwsh
+        run: |
+          $exe = ".\dist\RotorCuda-PRO-Windows-x64\RotorCuda-PRO.exe"
+          $binsort = ".\dist\RotorCuda-PRO-Windows-x64\BinSort\BinSort.exe"
+          Write-Host "=== Testing RotorCuda-PRO.exe -v ==="
+          & $exe -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Testing RotorCuda-PRO.exe -c (CPU Secp256K1 & Int Self-Check) ==="
+          & $exe -c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Testing BinSort.exe (20-byte Lexicographical Sort) ==="
+          $raw = [byte[]](0x7c,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,
+                          0x0c,0xc2,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x02,
+                          0x4d,0x26,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03)
+          [System.IO.File]::WriteAllBytes("$env:TEMP\raw_test.bin", $raw)
+          & $binsort 20 "$env:TEMP\raw_test.bin" "$env:TEMP\sorted_test.bin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sorted = [System.IO.File]::ReadAllBytes("$env:TEMP\sorted_test.bin")
+          if ($sorted[0] -ne 0x0c -or $sorted[20] -ne 0x4d -or $sorted[40] -ne 0x7c) {
+            Write-Error "BinSort order verification failed!"
+            exit 1
+          }
+          Write-Host "ALL WINDOWS VERIFICATION TESTS PASSED!"
+
+      - name: Upload Windows Build Artifacts (Setup.exe & Portable ZIP)
+        uses: actions/upload-artifact@v4
+        with:
+          name: RotorCuda-PRO-v2.0-Windows-x64
+          path: |
+            dist/RotorCuda-PRO-v2.0-Windows-x64-Setup.exe
+            dist/RotorCuda-PRO-v2.0-Windows-x64-Portable.zip
+          retention-days: 90
+
+      - name: Publish GitHub Release (on Tag or Manual Release Tag)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }}
+          name: "RotorCuda-PRO ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }} — Windows x64 Installer & Portable"
+          generate_release_notes: true
+          files: |
+            dist/RotorCuda-PRO-v2.0-Windows-x64-Setup.exe
+            dist/RotorCuda-PRO-v2.0-Windows-x64-Portable.zip

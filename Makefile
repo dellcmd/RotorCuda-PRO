@@ -59,14 +59,14 @@ CXXFLAGS   = -DWITHGPU $(TUNING_DEFS) -include cstdint -m64 -march=native -Wno-w
 else
 CXXFLAGS   = -DWITHGPU $(TUNING_DEFS) -include cstdint -m64 -O3 -march=native -Wno-write-strings -I. -I$(CUDA_INC)
 endif
-LFLAGS     = -lgmp -lpthread -L$(CUDA_LIB) -lcudart
+LFLAGS     = -lpthread -L$(CUDA_LIB) -lcudart
 else
 ifdef debug
 CXXFLAGS   = $(TUNING_DEFS) -include cstdint -m64 -march=native -Wno-write-strings -g -I. -I$(CUDA_INC)
 else
 CXXFLAGS   = $(TUNING_DEFS) -include cstdint -m64 -O3 -march=native -Wno-write-strings -I. -I$(CUDA_INC)
 endif
-LFLAGS     = -lgmp -lpthread
+LFLAGS     = -lpthread
 endif
 
 #--------------------------------------------------------------------

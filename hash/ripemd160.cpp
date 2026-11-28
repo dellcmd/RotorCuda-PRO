@@ -17,6 +17,10 @@
 
 #include "ripemd160.h"
 #include <string.h>
+#ifdef WIN64
+#include <intrin.h>
+#include <stdlib.h>
+#endif
 
 /// Internal RIPEMD-160 implementation.
 namespace _ripemd160

@@ -18,7 +18,7 @@
 
 using namespace std;
 bool should_exit = false;
-volatile sig_atomic_t gThermalPauseRequested = 0;
+volatile int gThermalPauseRequested = 0;
 
 // ----------------------------------------------------------------------------
 void usage()
@@ -190,12 +190,19 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 {
 	switch (fdwCtrlType) {
 	case CTRL_C_EVENT:
-		//printf("\n\nCtrl-C event\n\n");
+	case CTRL_BREAK_EVENT:
+	case CTRL_CLOSE_EVENT:
+		if (should_exit) {
+			printf("\n\n  FORCE EXIT\n");
+			return FALSE;
+		}
+		printf("\n\n  [!] Stop signal detected — finishing current step and saving state safely...\n");
+		fflush(stdout);
 		should_exit = true;
 		return TRUE;
 
 	default:
-		return TRUE;
+		return FALSE;
 	}
 }
 #else
@@ -549,7 +556,9 @@ int main(int argc, char** argv)
 		nbCPUThread = 0;
 
 	if (autoMode) {
-#ifndef WIN64
+#ifdef WIN64
+		SetConsoleCtrlHandler(CtrlHandler, TRUE);
+#else
 		signal(SIGINT, CtrlHandler);
 		signal(SIGTERM, CtrlHandler);
 		signal(SIGUSR1, ThermalPauseHandler);

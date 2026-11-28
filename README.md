@@ -4,9 +4,9 @@
 
 ### High-Performance CUDA Bitcoin & Multi-Target Keyspace Engine (`secp256k1` + `Hash160`) with Zero-Spill PTX Arithmetic, 32-Bit `InvModP`, 7-Round RIPEMD-160 Early Exit, Multi-Address `BinSort` & Persistent Auto-Mode
 
-[![OS: Linux x86_64](https://img.shields.io/badge/OS-Linux%20x86__64%20(Ubuntu%20%7C%20Debian%20%7C%20Pop!__OS)-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#operating-system--prerequisites)
+[![OS: Linux & Windows](https://img.shields.io/badge/OS-Linux%20x86__64%20%7C%20Windows%207%2F8%2F10%2F11%20x64-FCC624?style=for-the-badge&logo=windows&logoColor=black)](#operating-system--prerequisites)
 [![CUDA](https://img.shields.io/badge/CUDA-12.4%2B-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
-[![Arch](https://img.shields.io/badge/GPU-sm__75%20%7C%20sm__86%20%7C%20sm__89%20%7C%20sm__120-2ea44f?style=for-the-badge)](#build-instructions)
+[![Arch](https://img.shields.io/badge/GPU-sm__52%20to%20sm__120-2ea44f?style=for-the-badge)](#build-instructions)
 [![Speed](https://img.shields.io/badge/RTX%204060-1.24%20Gk%2Fs%2024%2F7%20%7C%201.61%20Gk%2Fs%20Peak-FFD33D?style=for-the-badge)](#benchmarks)
 [![Spills](https://img.shields.io/badge/PTXAS%20Spills-0%20Bytes-3FB950?style=for-the-badge)](#screenshots)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)
@@ -14,7 +14,9 @@
 </div>
 
 > [!NOTE]
-> **Operating System:** Built and tested natively on **Linux `x86_64`** (`Ubuntu 22.04 / 24.04`, `Debian`, `Pop!_OS`) using `NVIDIA CUDA Toolkit 12.4+` and `g++-12`. The included [`BinSort/`](BinSort/) companion suite provides both a Linux `Makefile` and Visual Studio `.vcxproj` project files.
+> **Supported Operating Systems:**
+> - **Linux `x86_64`** (`Ubuntu 22.04 / 24.04`, `Debian`, `Pop!_OS`) with `NVIDIA CUDA Toolkit 12.4+` & `g++-12` (zero external `libgmp` dependency).
+> - **Windows `x64` (`Windows 7 SP1 / 8 / 8.1 / 10 / 11`)** — standalone static builds (`/MT` + `cudart_static.lib`, zero DLLs needed) with **Inno Setup Installer (`Setup.exe`)**, **Portable `.zip`**, 1-click `.bat` launchers, `BinSort.exe`, and automated GitHub Actions release builds (`windows/build_windows.bat` + `.github/workflows/build-windows.yml`). *(CUDA 12.x GPU mode requires Windows 10/11 with NVIDIA Driver 525+; CPU mode & `BinSort.exe` run on all 64-bit Windows 7–11).*
 
 ---
 
@@ -180,11 +182,20 @@ PubK (HEX): 02F253D0A2720C74BEE38E40515250EEEB05B3854862EC2B956EE61AFF25FB1CD0
 
 ## Operating System & Prerequisites
 
-### Build Instructions
+### Windows x64 Ready-to-Run Installer & Portable Build (`Windows 7 / 8 / 10 / 11`)
+
+- **Option 1 — Direct Download (No Compilation Needed):** Download `RotorCuda-PRO-v2.0-Windows-x64-Setup.exe` (Windows Installer with Start Menu, Desktop shortcuts & optional `PATH` integration) or `RotorCuda-PRO-v2.0-Windows-x64-Portable.zip` directly from the repository **[Releases](https://github.com/dellcmd/RotorCuda-PRO/releases)** / **[Actions](https://github.com/dellcmd/RotorCuda-PRO/actions)** page.
+- **Option 2 — One-Click Local Windows Build:** With Visual Studio 2019/2022 (`Desktop development with C++`) and NVIDIA CUDA Toolkit 12.x installed, run:
+```bat
+windows\build_windows.bat
+```
+- **Included Ready-to-Click Windows Launchers (`windows/launchers/`):** `Start_Puzzle71_AutoMode.bat`, `Start_MultiAddress_BinSort.bat`, `Check_GPU_And_Benchmark.bat`, and `Open_CLI.bat`. Static `/MT` + `cudart_static.lib` linkage ensures zero missing DLLs (`VCRUNTIME140.dll`, `cudart64_*.dll`, `gmp.dll`).
+
+### Build Instructions (Linux `x86_64`)
 
 #### Prerequisites (`Ubuntu / Debian / Pop!_OS Linux x86_64`)
 ```bash
-sudo apt update && sudo apt install -y build-essential g++-12 libgmp-dev nvidia-cuda-toolkit python3 python3-pip && pip3 install base58
+sudo apt update && sudo apt install -y build-essential g++-12 nvidia-cuda-toolkit python3 python3-pip && pip3 install base58
 ```
 
 #### Architecture Build Commands

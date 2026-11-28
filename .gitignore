@@ -1,6 +1,9 @@
 # Build artifacts & binaries
 obj/
+obj_win/
+dist/
 *.o
+*.obj
 *.d
 RotorCuda-PRO
 Rotor
