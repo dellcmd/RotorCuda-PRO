@@ -5,6 +5,15 @@ obj/
 RotorCuda-PRO
 Rotor
 *.exe
+BinSort/BinSort
+BinSort/BinSort.exe
+BinSort/obj/
+
+# Binary target lists & local input test files
+*.bin
+in.txt
+BinSort/in.txt
+Found*.txt
 
 # Runtime progress, history & recovered keys (NEVER commit private search data!)
 smart_history.db
