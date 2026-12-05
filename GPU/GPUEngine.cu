@@ -190,6 +190,7 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 {
 
 	// Initialise CUDA
+	this->gpuId = gpuId;
 	this->nbThreadPerGroup = nbThreadPerGroup;
 	this->searchMode = searchMode;
 	this->compMode = compMode;
@@ -287,6 +288,7 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 {
 
 	// Initialise CUDA
+	this->gpuId = gpuId;
 	this->nbThreadPerGroup = nbThreadPerGroup;
 	this->searchMode = searchMode;
 	this->compMode = compMode;
@@ -521,6 +523,9 @@ void GPUEngine::PrintCudaInfo()
 
 GPUEngine::~GPUEngine()
 {
+	if (gpuId >= 0) {
+		cudaSetDevice(gpuId);
+	}
 	if (cudaStream) {
 		cudaStreamSynchronize((cudaStream_t)cudaStream);
 		cudaStreamDestroy((cudaStream_t)cudaStream);
@@ -531,23 +536,31 @@ GPUEngine::~GPUEngine()
 			cudaEventDestroy((cudaEvent_t)cudaEvt[b]);
 			cudaEvt[b] = nullptr;
 		}
-		if (outputBufferPinned[b]) CudaSafeCall(cudaFreeHost(outputBufferPinned[b]));
-		if (outputBuffer[b]) CudaSafeCall(cudaFree(outputBuffer[b]));
+		if (outputBufferPinned[b]) { CudaSafeCall(cudaFreeHost(outputBufferPinned[b])); outputBufferPinned[b] = nullptr; }
+		if (outputBuffer[b]) { CudaSafeCall(cudaFree(outputBuffer[b])); outputBuffer[b] = nullptr; }
 	}
-	CudaSafeCall(cudaFree(inputKey));
-	if (searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX)
-		CudaSafeCall(cudaFree(inputBloomLookUp));
-	else
-		CudaSafeCall(cudaFree(inputHashORxpoint));
+	if (inputKey) { CudaSafeCall(cudaFree(inputKey)); inputKey = nullptr; }
+	if (searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX) {
+		if (inputBloomLookUp) { CudaSafeCall(cudaFree(inputBloomLookUp)); inputBloomLookUp = nullptr; }
+	} else {
+		if (inputHashORxpoint) { CudaSafeCall(cudaFree(inputHashORxpoint)); inputHashORxpoint = nullptr; }
+	}
 
-	CudaSafeCall(cudaFree(__2Gnx));
-	CudaSafeCall(cudaFree(__2Gny));
-	CudaSafeCall(cudaFree(_Gx));
-	CudaSafeCall(cudaFree(_Gy));
+	if (__2Gnx) { CudaSafeCall(cudaFree(__2Gnx)); __2Gnx = nullptr; }
+	if (__2Gny) { CudaSafeCall(cudaFree(__2Gny)); __2Gny = nullptr; }
+	if (_Gx) { CudaSafeCall(cudaFree(_Gx)); _Gx = nullptr; }
+	if (_Gy) { CudaSafeCall(cudaFree(_Gy)); _Gy = nullptr; }
 
 	if (inputKeyPinned) {
 		CudaSafeCall(cudaFreeHost(inputKeyPinned));
 		inputKeyPinned = nullptr;
+	}
+}
+
+void GPUEngine::BindDevice()
+{
+	if (gpuId >= 0) {
+		CudaSafeCall(cudaSetDevice(gpuId));
 	}
 }
 
@@ -562,6 +575,7 @@ int GPUEngine::GetNbThread()
 
 bool GPUEngine::queueKernel(int bufIdx)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	cudaStream_t st = (cudaStream_t)cudaStream;
 	uint32_t* outBuf = outputBuffer[bufIdx];
 	uint32_t* outPin = outputBufferPinned[bufIdx];
@@ -639,6 +653,7 @@ bool GPUEngine::callKernelSEARCH_MODE_SX() { return queueKernel(curBuf); }
 
 bool GPUEngine::SetKeys(Point* p)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	cudaStream_t st = (cudaStream_t)cudaStream;
 	for (int i = 0; i < nbThread; i += nbThreadPerGroup) {
 		for (int j = 0; j < nbThreadPerGroup; j++) {
@@ -665,6 +680,7 @@ bool GPUEngine::SetKeys(Point* p)
 
 bool GPUEngine::ResetKeys(Point* p)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	if (cudaStream) {
 		CudaSafeCall(cudaStreamSynchronize((cudaStream_t)cudaStream));
 	}
@@ -673,6 +689,7 @@ bool GPUEngine::ResetKeys(Point* p)
 
 void GPUEngine::Sync()
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	if (cudaStream) {
 		CudaSafeCall(cudaStreamSynchronize((cudaStream_t)cudaStream));
 	}
@@ -682,6 +699,7 @@ void GPUEngine::Sync()
 
 bool GPUEngine::LaunchSEARCH_MODE_MA(std::vector<ITEM>& dataFound, bool spinWait)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	dataFound.clear();
 	int b = curBuf;
 	cudaEvent_t ev = (cudaEvent_t)cudaEvt[b];
@@ -719,6 +737,7 @@ bool GPUEngine::LaunchSEARCH_MODE_MA(std::vector<ITEM>& dataFound, bool spinWait
 
 bool GPUEngine::LaunchSEARCH_MODE_SA(std::vector<ITEM>& dataFound, bool spinWait)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	dataFound.clear();
 	int b = curBuf;
 	cudaEvent_t ev = (cudaEvent_t)cudaEvt[b];
@@ -752,6 +771,7 @@ bool GPUEngine::LaunchSEARCH_MODE_SA(std::vector<ITEM>& dataFound, bool spinWait
 
 bool GPUEngine::LaunchSEARCH_MODE_MX(std::vector<ITEM>& dataFound, bool spinWait)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	dataFound.clear();
 	int b = curBuf;
 	cudaEvent_t ev = (cudaEvent_t)cudaEvt[b];
@@ -787,6 +807,7 @@ bool GPUEngine::LaunchSEARCH_MODE_MX(std::vector<ITEM>& dataFound, bool spinWait
 
 bool GPUEngine::LaunchSEARCH_MODE_SX(std::vector<ITEM>& dataFound, bool spinWait)
 {
+	CudaSafeCall(cudaSetDevice(gpuId));
 	dataFound.clear();
 	int b = curBuf;
 	cudaEvent_t ev = (cudaEvent_t)cudaEvt[b];

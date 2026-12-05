@@ -12,12 +12,12 @@ where python >nul 2>&1
 if errorlevel 1 goto :no_python
 
 echo [*] Python detected - launching supervisor.py with 87C Thermal Guard...
-python supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000000000000000:7fffffffffffffffff --gpui 0 --gpux 96,256 --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db --max-temp 87
+python supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000000000000000:7fffffffffffffffff --gpui 0 --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db --max-temp 87
 goto :done
 
 :no_python
 echo [*] Python not found - launching native C++ Persistent Auto-Mode directly...
-RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 
 :done
 echo.

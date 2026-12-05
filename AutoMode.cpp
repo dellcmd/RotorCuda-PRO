@@ -541,7 +541,7 @@ int AutoMode::run(int argc, char** argv,
     unsigned long long globalMax = hex_to_u64(rEndHex.substr(0, prefixLen));
 
     printf("\n==============================================================================\n");
-    printf("  Rotor-Cuda PRO — Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
+    printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
     printf("==============================================================================\n");
     printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
     printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",

@@ -196,7 +196,7 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 			printf("\n\n  FORCE EXIT\n");
 			return FALSE;
 		}
-		printf("\n\n  [!] Stop signal detected — finishing current step and saving state safely...\n");
+		printf("\n\n  [!] Stop signal detected - finishing current step and saving state safely...\n");
 		fflush(stdout);
 		should_exit = true;
 		return TRUE;
@@ -211,7 +211,7 @@ void CtrlHandler(int signum) {
 		printf("\n\n  FORCE EXIT\n");
 		exit(signum);
 	}
-	printf("\n\n  [!] Ctrl+C detected — finishing current step and saving state safely...\n");
+	printf("\n\n  [!] Ctrl+C detected - finishing current step and saving state safely...\n");
 	should_exit = true;
 }
 
@@ -393,7 +393,18 @@ int main(int argc, char** argv)
 				autoCfg.prefixLen = std::stoi(optArg.arg);
 			}
 			else if (optArg.equals("", "--filter")) {
-				autoCfg.filterLevel = std::stoi(optArg.arg);
+				size_t pos = 0;
+				int val = -1;
+				try {
+					val = std::stoi(optArg.arg, &pos);
+				} catch (...) {
+					pos = 0;
+				}
+				if (pos != optArg.arg.size() || val < 0 || val > 2) {
+					printf("  Error: Invalid --filter '%s'. Pass ONE value only: 0 (off), 1 (standard), or 2 (strict smart filter, recommended).\n", optArg.arg.c_str());
+					return -1;
+				}
+				autoCfg.filterLevel = val;
 			}
 			else if (optArg.equals("", "--edge-skip")) {
 				autoCfg.edgeSkipPct = std::stod(optArg.arg);

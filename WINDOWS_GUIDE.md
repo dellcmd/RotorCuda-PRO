@@ -66,23 +66,24 @@ RotorCuda-PRO.exe -l && RotorCuda-PRO.exe -c
 
 ### 2. Practical 3-Second Private Key Recovery Test (`400000000000123456`)
 ```bat
-RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found_Test.txt --range 400000000000000000:4000000000ffffffff 1PhrWErfuHyu3g8xAjGCyCwaN4BRY5EGUe
+RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found_Test.txt --range 400000000000000000:4000000000ffffffff 1PhrWErfuHyu3g8xAjGCyCwaN4BRY5EGUe
 ```
 
 ### 3. Native 24/7 Persistent Auto-Mode (No Python Required — Puzzle 71)
 ```bat
-RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 ```
 
 ### 4. Supervised 24/7 Auto-Mode with `87°C` Win32 Thermal Guard (Requires Python 3)
 ```bat
-python supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000000000000000:7fffffffffffffffff --gpui 0 --gpux 96,256 --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db --max-temp 87
+python supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000000000000000:7fffffffffffffffff --gpui 0 --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db --max-temp 87
 ```
 
-### 5. Multi-GPU Run (`GPU 0` & `GPU 1`)
+### 5. Multi-GPU Run (`GPU 0` & `GPU 1` — Auto-Grid & Mixed-GPU Load Balancing)
 ```bat
-RotorCuda-PRO.exe -g --gpui 0,1 --gpux 96,256,96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+RotorCuda-PRO.exe -g --gpui 0,1 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 ```
+*(Omitting `--gpux` automatically configures `4×SM,256` per GPU — e.g. `680×256` on RTX 5090 + `336×256` on RTX 5080 — and distributes each batch proportionally to each card's power so neither GPU sits idle. Pass a single `--filter` digit: `0`, `1`, or `2`.)*
 
 ### 6. CPU-Only Mode (Works on All Windows 7 / 8 / 10 / 11 PCs Without NVIDIA GPU)
 ```bat
@@ -113,11 +114,11 @@ python BinSort\BTC_addr_to_hash160.py targets.txt targets_raw.bin && BinSort\Bin
 
 3. Scan a small test range and recover every matching key inside it (without `-a`):
 ```bat
-RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m addresses --coin BTC -o Found_Multi.txt --range 400000000000000000:4000000000ffffffff -i targets_sorted.bin
+RotorCuda-PRO.exe -g --gpui 0 -m addresses --coin BTC -o Found_Multi.txt --range 400000000000000000:4000000000ffffffff -i targets_sorted.bin
 ```
 4. Scan Puzzle 71 continuously in Persistent Auto-Mode (`-a` + `-m addresses`):
 ```bat
-RotorCuda-PRO.exe -g --gpui 0 --gpux 96,256 -m addresses --coin BTC -o Found_Multi.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db -i targets_sorted.bin
+RotorCuda-PRO.exe -g --gpui 0 -m addresses --coin BTC -o Found_Multi.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db -i targets_sorted.bin
 ```
 
 ---

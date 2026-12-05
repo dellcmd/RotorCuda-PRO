@@ -14,6 +14,7 @@
 #include <sstream>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <csignal>
 #include <stdlib.h>
 
@@ -1496,17 +1497,53 @@ bool Rotor::RunPersistentGPUAuto(
 			break;
 		}
 
-		Int bStart, bEnd, bSpan, gpuSpan;
+		Int bStart, bEnd, bSpan;
 		bStart.SetBase16(startHex.c_str());
 		bEnd.SetBase16(endHex.c_str());
 		bSpan.Set(&bEnd);
 		bSpan.Sub(&bStart);
 		bSpan.AddOne();
 
+		// Proportional multi-GPU work split weighted by each GPU's nbThread (auto-balances mixed GPUs e.g. RTX 5090 + 5080)
+		uint64_t totalThreads = 0;
+		for (int gi = 0; gi < nbGPU; gi++) {
+			totalThreads += (uint64_t)ctxs[gi].nbThread;
+		}
+		if (totalThreads == 0) totalThreads = 1;
+
+		std::vector<Int> gpuSubStart(nbGPU), gpuSubEnd(nbGPU);
+		Int unitSpan(&bSpan);
+		Int totThInt;
+		totThInt.SetInt64(totalThreads);
+		unitSpan.Div(&totThInt);
+		bool useProportional = !unitSpan.IsZero();
+
+		Int equalSpan(&bSpan);
 		Int nbGpuInt;
 		nbGpuInt.SetInt32(nbGPU);
-		gpuSpan.Set(&bSpan);
-		gpuSpan.Div(&nbGpuInt);
+		equalSpan.Div(&nbGpuInt);
+
+		Int cursor(&bStart);
+		for (int gi = 0; gi < nbGPU; gi++) {
+			gpuSubStart[gi].Set(&cursor);
+			if (gi == nbGPU - 1) {
+				gpuSubEnd[gi].Set(&bEnd);
+				gpuSubEnd[gi].AddOne();
+			} else {
+				Int share;
+				if (useProportional) {
+					share.Set(&unitSpan);
+					share.Mult((uint64_t)ctxs[gi].nbThread);
+				} else {
+					share.Set(&equalSpan);
+				}
+				if (share.IsZero()) share.SetInt32(1);
+				cursor.Add(&share);
+				gpuSubEnd[gi].Set(&cursor);
+			}
+		}
+
+		double totalBatchKeysD = bSpan.ToDouble();
 
 		printf("\n[+] Global: %.6f%% | %s | Scanning %s:%s\n",
 			globalPct, batchLabel.c_str(), startHex.c_str(), endHex.c_str());
@@ -1515,44 +1552,81 @@ bool Rotor::RunPersistentGPUAuto(
 		std::atomic<uint64_t> batchKeysDone{0};
 		std::atomic<bool> batchFound{false};
 		std::atomic<bool> batchError{false};
+		std::atomic<uint64_t> thermalEpoch{0};
+		std::mutex printMtx;
 		double batchStartTime = Timer::get_tick();
+		double lastPrint = batchStartTime;
+		uint64_t lastPrintedKeys = 0;
+
+		unsigned int hwThreads = std::thread::hardware_concurrency();
+		int workersPerGpu = (hwThreads > 0) ? (int)std::max<unsigned int>(1u, std::min<unsigned int>(hwThreads, 16u) / (unsigned int)nbGPU) : 2;
 
 		auto runOneGpu = [&](int gi) {
 			PersistentCtx& c = ctxs[gi];
-			Int subStart(&bStart);
-			Int giOffset(&gpuSpan);
-			Int giIdx;
-			giIdx.SetInt32(gi);
-			giOffset.Mult(&giIdx);
-			subStart.Add(&giOffset);
+			// Bind this worker OS thread to its assigned CUDA device (required for multi-GPU streams/kernels!)
+			c.g->BindDevice();
 
-			Int subEnd;
-			if (gi == nbGPU - 1) {
-				subEnd.Set(&bEnd);
-				subEnd.AddOne();
-			} else {
-				subEnd.Set(&subStart);
-				subEnd.Add(&gpuSpan);
-			}
-
+			Int subStart(&gpuSubStart[gi]);
+			Int subEnd(&gpuSubEnd[gi]);
 			Int subSpan(&subEnd);
 			subSpan.Sub(&subStart);
+
 			Int thInt;
 			thInt.SetInt32(c.nbThread);
 			Int perThread(&subSpan);
 			perThread.Div(&thInt);
-			perThread.AddOne(); // ceiling so zero tail keys are ever skipped!
+			Int perThreadTargetInt(&perThread);
+			perThreadTargetInt.AddOne(); // ceiling so zero tail keys are ever skipped!
 
-			uint64_t perThreadTarget = perThread.bits64[0];
-			if (perThread.bits64[1] != 0 || perThread.bits64[2] != 0 || perThread.bits64[3] != 0) {
+			uint64_t perThreadTarget = perThreadTargetInt.bits64[0];
+			if (perThreadTargetInt.bits64[1] != 0 || perThreadTargetInt.bits64[2] != 0 || perThreadTargetInt.bits64[3] != 0) {
 				perThreadTarget = UINT64_MAX;
 			}
 
-			// Compute starting keys in parallel (fast arithmetic progression)
-			int savedDisplay = display;
-			display = 0;
-			getGPUStartingKeys(subStart, subEnd, c.g->GetGroupSize(), c.nbThread, c.keys, c.p);
-			display = savedDisplay;
+			// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
+			int groupSize = c.g->GetGroupSize();
+			Int tRangeStart2(&subStart);
+			for (int i = 0; i < c.nbThread; i++) {
+				c.keys[i].Set(&tRangeStart2);
+				tRangeStart2.Add(&perThread);
+			}
+
+			bool canStep = !perThread.IsZero();
+			Point stepP;
+			if (canStep) {
+				stepP = secp->ComputePublicKey(&perThread);
+			}
+
+			int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
+			auto initWorker = [&](int tid) {
+				int startIdx = (c.nbThread * tid) / numWorkers;
+				int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
+				if (startIdx >= endIdx) return;
+
+				Int k(&c.keys[startIdx]);
+				k.Add((uint64_t)(groupSize / 2));
+				Point cur = secp->ComputePublicKey(&k);
+				c.p[startIdx] = cur;
+
+				for (int i = startIdx + 1; i < endIdx; i++) {
+					if (canStep && !cur.x.IsEqual(&stepP.x)) {
+						cur = secp->AddDirect(cur, stepP);
+					} else {
+						Int ki(&c.keys[i]);
+						ki.Add((uint64_t)(groupSize / 2));
+						cur = secp->ComputePublicKey(&ki);
+					}
+					c.p[i] = cur;
+				}
+			};
+			if (numWorkers <= 1) {
+				initWorker(0);
+			} else {
+				std::vector<std::thread> workers;
+				workers.reserve(numWorkers);
+				for (int t = 0; t < numWorkers; t++) workers.emplace_back(initWorker, t);
+				for (auto& th : workers) th.join();
+			}
 
 			if (!c.g->ResetKeys(c.p)) {
 				batchError.store(true);
@@ -1561,8 +1635,7 @@ bool Rotor::RunPersistentGPUAuto(
 
 			std::vector<ITEM> found;
 			uint64_t stepOffset = 0;
-			double lastPrint = Timer::get_tick();
-			uint64_t lastPrintedKeys = 0;
+			uint64_t seenThermalEpoch = thermalEpoch.load(std::memory_order_relaxed);
 
 			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)) {
 				bool ok = false;
@@ -1595,7 +1668,10 @@ bool Rotor::RunPersistentGPUAuto(
 						verified = checkPrivKeyX(matchKey, it.incr, it.mode);
 					}
 					if (verified) {
-						nbFoundKey++;
+						{
+							std::lock_guard<std::mutex> lk(printMtx);
+							nbFoundKey++;
+						}
 						batchFound.store(true);
 					}
 				}
@@ -1604,11 +1680,12 @@ bool Rotor::RunPersistentGPUAuto(
 				uint64_t iterKeys = c.stepSize * (uint64_t)c.nbThread;
 				uint64_t curBatchKeys = batchKeysDone.fetch_add(iterKeys, std::memory_order_relaxed) + iterKeys;
 
-				if (gi == 0) {
+				{
 					double now = Timer::get_tick();
-					if (now - lastPrint >= 1.0) {
+					std::unique_lock<std::mutex> lk(printMtx, std::try_to_lock);
+					if (lk.owns_lock() && (now - lastPrint >= 1.0)) {
 						double instRate = (double)(curBatchKeys - lastPrintedKeys) / (now - lastPrint);
-						double pct = (perThreadTarget > 0) ? std::min(100.0, (double)stepOffset * 100.0 / (double)perThreadTarget) : 0.0;
+						double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
 						double elapsed = now - sessionStart;
 						printf("\r  [GPU: %.3f Gk/s] [Batch: %5.1f%%] [BatchKeys: %s] [Session: %.0fs]   ",
 							instRate / 1e9, pct, formatThousands(curBatchKeys).c_str(), elapsed);
@@ -1622,23 +1699,30 @@ bool Rotor::RunPersistentGPUAuto(
 					break;
 				}
 
-				// Non-destructive thermal pause (SIGUSR1 on Linux / Win32 Event on Windows): cools GPU without losing batch progress!
+				// Non-destructive thermal pause (SIGUSR1 on Linux / Win32 Event on Windows): cools ALL GPUs cleanly without losing batch progress!
 #ifdef WIN64
 				if (gi == 0 && hCoolEvt && WaitForSingleObject(hCoolEvt, 0) == WAIT_OBJECT_0) {
 					gThermalPauseRequested = 1;
 				}
 #endif
 				if (gThermalPauseRequested && !should_exit) {
-					c.g->Sync();
-					if (gi == 0) {
-						double pct = (perThreadTarget > 0) ? std::min(100.0, (double)stepOffset * 100.0 / (double)perThreadTarget) : 0.0;
+					std::lock_guard<std::mutex> lk(printMtx);
+					if (gThermalPauseRequested) {
+						gThermalPauseRequested = 0;
+						thermalEpoch.fetch_add(1, std::memory_order_release);
+						double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
 						printf("\n  [THERMAL] GPU cooling pause 25s (preserving progress at %.1f%%)...\n", pct);
 						fflush(stdout);
 					}
+				}
+				uint64_t curThermalEp = thermalEpoch.load(std::memory_order_acquire);
+				if (curThermalEp > seenThermalEpoch && !should_exit) {
+					seenThermalEpoch = curThermalEp;
+					c.g->Sync();
 					for (int sec = 0; sec < 25 && !should_exit; ++sec) {
 						Timer::SleepMillis(1000);
 					}
-					gThermalPauseRequested = 0;
+					std::lock_guard<std::mutex> lk(printMtx);
 					lastPrint = Timer::get_tick();
 					lastPrintedKeys = batchKeysDone.load(std::memory_order_relaxed);
 				}
@@ -1662,7 +1746,7 @@ bool Rotor::RunPersistentGPUAuto(
 		fflush(stdout);
 
 		if (batchError.load()) {
-			printf("[!] GPU error encountered — aborting without marking range complete.\n");
+			printf("[!] GPU error encountered - aborting without marking range complete.\n");
 			break;
 		}
 		if (batchFound.load()) {

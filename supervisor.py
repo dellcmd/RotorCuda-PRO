@@ -28,7 +28,7 @@ TARGET_ADDRESS = "1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU"
 GLOBAL_RANGE   = "400000000000000000:7fffffffffffffffff"  # Bitcoin Puzzle 71
 
 GPU_IDS        = "0"
-GPU_GRID       = "96,256"       # Optimal zero-spill grid on RTX 4060 (~1.24–1.28 Gk/s)
+GPU_GRID       = ""             # Empty = Auto-Grid (4*SM,256 per GPU: 96,256 on RTX 4060; 680,256 on RTX 5090; works with --gpui 0,1)
 BATCH_SIZE     = 1              # 1 prefix (9-hex = 2^36 keys, ~55.5s on RTX 4060)
 PREFIX_LENGTH  = 0              # 0 = auto-detect from smart_history.db (default 9)
 FILTER_LEVEL   = 2              # 0=off | 1=standard | 2=strict smart filter
@@ -81,11 +81,12 @@ def get_gpu_temp(gpu_id="0", smi_path=None):
         if IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         out = subprocess.check_output(
-            [smi_path, "-i", str(gpu_id).split(",")[0],
+            [smi_path, "-i", str(gpu_id),
              "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
             **kwargs
         ).strip()
-        return int(out)
+        temps = [int(line.strip()) for line in out.splitlines() if line.strip().isdigit()]
+        return max(temps) if temps else None
     except Exception:
         return None
 
@@ -131,7 +132,7 @@ def main():
     parser.add_argument("--coin", default="BTC", choices=["BTC", "ETH"], help="Coin type (BTC or ETH)")
     parser.add_argument("--range", default=GLOBAL_RANGE, help="Global hex range START:END")
     parser.add_argument("--gpui", default=GPU_IDS, help="GPU id(s), e.g. 0 or 0,1")
-    parser.add_argument("--gpux", default=GPU_GRID, help="GPU grid, e.g. 96,256")
+    parser.add_argument("--gpux", default=GPU_GRID, help="Optional GPU grid override (empty = auto 4*SM,256 per GPU)")
     parser.add_argument("--batch", type=int, default=BATCH_SIZE, help="Prefixes per batch")
     parser.add_argument("--prefix-len", type=int, default=PREFIX_LENGTH, help="Prefix hex length (0=auto)")
     parser.add_argument("--filter", type=int, default=FILTER_LEVEL, choices=[0, 1, 2], help="Filter level")
@@ -158,7 +159,10 @@ def main():
         exe_path,
         "-g",
         "--gpui", args.gpui,
-        "--gpux", args.gpux,
+    ]
+    if args.gpux and args.gpux.strip():
+        cmd += ["--gpux", args.gpux.strip()]
+    cmd += [
         "-m", mode,
         "--coin", args.coin,
         "-o", args.out,
