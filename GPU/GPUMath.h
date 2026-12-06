@@ -348,6 +348,20 @@ __device__ __forceinline__ void ModSub256(uint64_t *r, const uint64_t *b)
     USUB1(r[3], 0ULL);
 }
 
+// Compute only parity (bit 0) of (a - b) mod p without full 256-bit reduction
+__device__ __forceinline__ uint8_t ModSub256isOdd(const uint64_t *a, const uint64_t *b)
+{
+    uint64_t t0, t1, t2, t3;
+    uint32_t borrow;
+    USUBO(t0, a[0], b[0]);
+    USUBC(t1, a[1], b[1]);
+    USUBC(t2, a[2], b[2]);
+    USUBC(t3, a[3], b[3]);
+    rc_subc_32(borrow, 0u, 0u);
+    (void)t1; (void)t2; (void)t3;
+    return (uint8_t)(((uint32_t)t0 ^ borrow) & 1u);
+}
+
 // ---------------------------------------------------------------------------------------
 
 __device__ __forceinline__ uint32_t ctz(uint64_t x)
@@ -916,7 +930,7 @@ __device__ __forceinline__ void rc_reduce_512(uint64_t* res, uint64_t* buff)
     UADD(res[3], buff[3], 0ULL);
 }
 
-__device__ __forceinline__ void _ModMult(uint64_t *r, uint64_t *a, uint64_t *b)
+__device__ __forceinline__ void _ModMult(uint64_t *r, const uint64_t *a, const uint64_t *b)
 {
     uint64_t r512[8];
     uint64_t t[NBBLOCK];
@@ -931,7 +945,7 @@ __device__ __forceinline__ void _ModMult(uint64_t *r, uint64_t *a, uint64_t *b)
     rc_reduce_512(r, r512);
 }
 
-__device__ __forceinline__ void _ModMult(uint64_t *r, uint64_t *a)
+__device__ __forceinline__ void _ModMult(uint64_t *r, const uint64_t *a)
 {
     _ModMult(r, a, r);
 }

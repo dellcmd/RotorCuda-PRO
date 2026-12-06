@@ -78,8 +78,8 @@ public:
 
 	~GPUEngine();
 
-	bool SetKeys(Point* p);
-	bool ResetKeys(Point* p);
+	bool SetKeys(Point* p, uint64_t maxLaunches = 0);
+	bool ResetKeys(Point* p, uint64_t maxLaunches = 0);
 	void Sync();
 	void BindDevice();
 	void SetPrefixRanges(const std::vector<PrefixRange>& ranges);
@@ -92,6 +92,7 @@ public:
 	int GetNbThread();
 	int GetGroupSize();
 	int GetStepSize();
+	int GetCudaCores() const { return totalCudaCores; }
 
 	//bool Check(Secp256K1 *secp);
 	std::string deviceName;
@@ -112,6 +113,7 @@ private:
 	int nbThread = 0;
 	int nbThreadPerGroup = 0;
 	int gpuId = -1;
+	int totalCudaCores = 1;
 	int pfxRangeCount = 0;
 	int pfxFastMode = 0; // 0=none, 1=exact 1-range w0, 2=exact 2-range w0, 3=general range
 
@@ -153,7 +155,10 @@ private:
 	uint64_t TOTAL_COUNT = 0;
 
 	void* cudaStream = nullptr;
+	void* cudaReadbackStream = nullptr;
 	void* cudaEvt[2] = { nullptr, nullptr };
+	bool boundedRun = false;
+	uint64_t remainingToQueue = 0;
 
 	bool queueKernel(int bufIdx);
 

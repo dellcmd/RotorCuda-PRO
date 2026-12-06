@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-windows-x64:
-    # Pin windows-2022 (Visual Studio 2022 / MSVC 14.4x) — officially supported by CUDA 12.6
+    # Pin windows-2022 (Visual Studio 2022 / MSVC 14.4x) — officially supported by CUDA 12.8
     # (windows-latest / VS 18 MSVC 14.52 triggers cudafe++ 0xC0000005 access violation)
     runs-on: windows-2022
 
@@ -24,10 +24,10 @@ jobs:
       - name: Checkout RotorCuda-PRO
         uses: actions/checkout@v4
 
-      - name: Install CUDA Toolkit 12.6 (nvcc + static cudart)
-        uses: Jimver/cuda-toolkit@v0.2.21
+      - name: Install CUDA Toolkit 12.8.1 (nvcc + static cudart + native Blackwell sm_120)
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '12.6.3'
+          cuda: '12.8.1'
           sub-packages: '["nvcc", "cudart"]'
           method: 'network'
 

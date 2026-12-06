@@ -191,7 +191,9 @@ int _ConvertSMVer2Cores(int major, int minor)
 		{0x87, 128},
 		{0x89, 128},
 		{0x90, 128},
+		{0xA0, 128},
 		{0xC0, 128},
+		{0xC1, 128},
 		{-1, -1}
 	};
 
@@ -205,7 +207,7 @@ int _ConvertSMVer2Cores(int major, int minor)
 		index++;
 	}
 
-	return 0;
+	return (major >= 9) ? 128 : 0;
 
 }
 
@@ -250,6 +252,8 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 		nbThreadGroup = deviceProp.multiProcessorCount * ((nbThreadPerGroup >= 256) ? 4 : 8);
 
 	this->nbThread = nbThreadGroup * nbThreadPerGroup;
+	this->totalCudaCores = deviceProp.multiProcessorCount * _ConvertSMVer2Cores(deviceProp.major, deviceProp.minor);
+	if (this->totalCudaCores <= 0) this->totalCudaCores = deviceProp.multiProcessorCount * 64;
 	this->maxFound = maxFound;
 	this->outputSize = (maxFound * ITEM_SIZE_A + 4);
 	if (this->searchMode == (int)SEARCH_MODE_MX)
@@ -270,11 +274,14 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 	CudaSafeCall(cudaDeviceSetLimit(cudaLimitStackSize, stackSize));
 
 	cudaStream_t st = nullptr;
+	cudaStream_t rbSt = nullptr;
 	cudaEvent_t ev0 = nullptr, ev1 = nullptr;
 	CudaSafeCall(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+	CudaSafeCall(cudaStreamCreateWithFlags(&rbSt, cudaStreamNonBlocking));
 	CudaSafeCall(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming | cudaEventBlockingSync));
 	CudaSafeCall(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming | cudaEventBlockingSync));
 	cudaStream = (void*)st;
+	cudaReadbackStream = (void*)rbSt;
 	cudaEvt[0] = (void*)ev0;
 	cudaEvt[1] = (void*)ev1;
 	curBuf = 0;
@@ -342,6 +349,8 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 		nbThreadGroup = deviceProp.multiProcessorCount * ((nbThreadPerGroup >= 256) ? 4 : 8);
 
 	this->nbThread = nbThreadGroup * nbThreadPerGroup;
+	this->totalCudaCores = deviceProp.multiProcessorCount * _ConvertSMVer2Cores(deviceProp.major, deviceProp.minor);
+	if (this->totalCudaCores <= 0) this->totalCudaCores = deviceProp.multiProcessorCount * 64;
 	this->maxFound = maxFound;
 	this->outputSize = (maxFound * ITEM_SIZE_A + 4);
 	if (this->searchMode == (int)SEARCH_MODE_SX)
@@ -362,11 +371,14 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 	CudaSafeCall(cudaDeviceSetLimit(cudaLimitStackSize, stackSize));
 
 	cudaStream_t st = nullptr;
+	cudaStream_t rbSt = nullptr;
 	cudaEvent_t ev0 = nullptr, ev1 = nullptr;
 	CudaSafeCall(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+	CudaSafeCall(cudaStreamCreateWithFlags(&rbSt, cudaStreamNonBlocking));
 	CudaSafeCall(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming | cudaEventBlockingSync));
 	CudaSafeCall(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming | cudaEventBlockingSync));
 	cudaStream = (void*)st;
+	cudaReadbackStream = (void*)rbSt;
 	cudaEvt[0] = (void*)ev0;
 	cudaEvt[1] = (void*)ev1;
 	curBuf = 0;
@@ -454,10 +466,19 @@ void GPUEngine::InitGenratorTable(Secp256K1* secp)
 		_2GnxPinned[i] = _2Gn.x.bits64[i];
 		_2GnyPinned[i] = _2Gn.y.bits64[i];
 	}
+	uint64_t* GnyPinned = nullptr;
+#if USE_CONST_GEN
+	CudaSafeCall(cudaHostAlloc(&GnyPinned, TSIZE, cudaHostAllocWriteCombined | cudaHostAllocMapped));
+#endif
 	for (uint64_t i = 0; i < size / 2; i++) {
+		Int ny = Gn[i].y;
+		ny.ModNeg();
 		for (int j = 0; j < nbDigit; j++) {
 			GxPinned[i * nbDigit + j] = Gn[i].x.bits64[j];
 			GyPinned[i * nbDigit + j] = Gn[i].y.bits64[j];
+#if USE_CONST_GEN
+			GnyPinned[i * nbDigit + j] = ny.bits64[j];
+#endif
 		}
 	}
 
@@ -487,6 +508,9 @@ void GPUEngine::InitGenratorTable(Secp256K1* secp)
 	CudaSafeCall(cudaMemcpy(_Gy, GyPinned, TSIZE, cudaMemcpyHostToDevice));
 #if USE_CONST_GEN
 	CudaSafeCall(cudaMemcpyToSymbol(c_Gy, GyPinned, TSIZE));
+	CudaSafeCall(cudaMemcpyToSymbol(c_Gny, GnyPinned, TSIZE));
+	CudaSafeCall(cudaFreeHost(GnyPinned));
+	GnyPinned = NULL;
 #endif
 	CudaSafeCall(cudaFreeHost(GyPinned));
 	GyPinned = NULL;
@@ -562,6 +586,11 @@ GPUEngine::~GPUEngine()
 		cudaStreamSynchronize((cudaStream_t)cudaStream);
 		cudaStreamDestroy((cudaStream_t)cudaStream);
 		cudaStream = nullptr;
+	}
+	if (cudaReadbackStream) {
+		cudaStreamSynchronize((cudaStream_t)cudaReadbackStream);
+		cudaStreamDestroy((cudaStream_t)cudaReadbackStream);
+		cudaReadbackStream = nullptr;
 	}
 	for (int b = 0; b < 2; b++) {
 		if (cudaEvt[b]) {
@@ -733,7 +762,7 @@ bool GPUEngine::callKernelSEARCH_MODE_SX() { return queueKernel(curBuf); }
 
 // ----------------------------------------------------------------------------
 
-bool GPUEngine::SetKeys(Point* p)
+bool GPUEngine::SetKeys(Point* p, uint64_t maxLaunches)
 {
 	CudaSafeCall(cudaSetDevice(gpuId));
 	cudaStream_t st = (cudaStream_t)cudaStream;
@@ -753,20 +782,33 @@ bool GPUEngine::SetKeys(Point* p)
 
 	CudaSafeCall(cudaMemcpyAsync(inputKey, inputKeyPinned, nbThread * 32 * 2, cudaMemcpyHostToDevice, st));
 
-	// Prime BOTH pipeline slots so the GPU NEVER sits idle between kernel launches!
+	// Prime pipeline slots (bounded runs drain cleanly with ZERO wasted kernels at chunk/jump boundary!)
 	curBuf = 0;
-	if (!queueKernel(0)) return false;
-	if (!queueKernel(1)) return false;
+	if (maxLaunches == 0) {
+		boundedRun = false;
+		remainingToQueue = 0;
+		if (!queueKernel(0)) return false;
+		if (!queueKernel(1)) return false;
+	} else {
+		boundedRun = true;
+		if (!queueKernel(0)) return false;
+		if (maxLaunches >= 2) {
+			if (!queueKernel(1)) return false;
+			remainingToQueue = maxLaunches - 2;
+		} else {
+			remainingToQueue = 0;
+		}
+	}
 	return true;
 }
 
-bool GPUEngine::ResetKeys(Point* p)
+bool GPUEngine::ResetKeys(Point* p, uint64_t maxLaunches)
 {
 	CudaSafeCall(cudaSetDevice(gpuId));
 	if (cudaStream) {
 		CudaSafeCall(cudaStreamSynchronize((cudaStream_t)cudaStream));
 	}
-	return SetKeys(p);
+	return SetKeys(p, maxLaunches);
 }
 
 void GPUEngine::Sync()
@@ -793,7 +835,9 @@ bool GPUEngine::LaunchSEARCH_MODE_MA(std::vector<ITEM>& dataFound, bool spinWait
 	if (nbFound > maxFound) nbFound = maxFound;
 
 	if (nbFound > 0) {
-		CudaSafeCall(cudaMemcpy(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_A + 4, cudaMemcpyDeviceToHost));
+		cudaStream_t rbSt = (cudaStream_t)cudaReadbackStream;
+		CudaSafeCall(cudaMemcpyAsync(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_A + 4, cudaMemcpyDeviceToHost, rbSt));
+		CudaSafeCall(cudaStreamSynchronize(rbSt));
 		for (uint32_t i = 0; i < nbFound; i++) {
 			uint32_t* itemPtr = outputBufferPinned[b] + (i * ITEM_SIZE_A32 + 1);
 			uint8_t* hash = (uint8_t*)(itemPtr + 2);
@@ -809,8 +853,14 @@ bool GPUEngine::LaunchSEARCH_MODE_MA(std::vector<ITEM>& dataFound, bool spinWait
 		}
 	}
 
-	// Re-queue slot b behind the already-running slot (b^1), then flip!
-	bool ok = queueKernel(b);
+	// Re-queue slot b behind the already-running slot (b^1) unless draining a bounded run, then flip!
+	bool ok = true;
+	if (!boundedRun) {
+		ok = queueKernel(b);
+	} else if (remainingToQueue > 0) {
+		remainingToQueue--;
+		ok = queueKernel(b);
+	}
 	curBuf = b ^ 1;
 	return ok;
 }
@@ -831,7 +881,9 @@ bool GPUEngine::LaunchSEARCH_MODE_SA(std::vector<ITEM>& dataFound, bool spinWait
 	if (nbFound > maxFound) nbFound = maxFound;
 
 	if (nbFound > 0) {
-		CudaSafeCall(cudaMemcpy(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_A + 4, cudaMemcpyDeviceToHost));
+		cudaStream_t rbSt = (cudaStream_t)cudaReadbackStream;
+		CudaSafeCall(cudaMemcpyAsync(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_A + 4, cudaMemcpyDeviceToHost, rbSt));
+		CudaSafeCall(cudaStreamSynchronize(rbSt));
 		for (uint32_t i = 0; i < nbFound; i++) {
 			uint32_t* itemPtr = outputBufferPinned[b] + (i * ITEM_SIZE_A32 + 1);
 			ITEM it;
@@ -844,7 +896,13 @@ bool GPUEngine::LaunchSEARCH_MODE_SA(std::vector<ITEM>& dataFound, bool spinWait
 		}
 	}
 
-	bool ok = queueKernel(b);
+	bool ok = true;
+	if (!boundedRun) {
+		ok = queueKernel(b);
+	} else if (remainingToQueue > 0) {
+		remainingToQueue--;
+		ok = queueKernel(b);
+	}
 	curBuf = b ^ 1;
 	return ok;
 }
@@ -864,7 +922,9 @@ bool GPUEngine::LaunchSEARCH_MODE_MX(std::vector<ITEM>& dataFound, bool spinWait
 	if (nbFound > maxFound) nbFound = maxFound;
 
 	if (nbFound > 0) {
-		CudaSafeCall(cudaMemcpy(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_X + 4, cudaMemcpyDeviceToHost));
+		cudaStream_t rbSt = (cudaStream_t)cudaReadbackStream;
+		CudaSafeCall(cudaMemcpyAsync(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_X + 4, cudaMemcpyDeviceToHost, rbSt));
+		CudaSafeCall(cudaStreamSynchronize(rbSt));
 		for (uint32_t i = 0; i < nbFound; i++) {
 			uint32_t* itemPtr = outputBufferPinned[b] + (i * ITEM_SIZE_X32 + 1);
 			uint8_t* pubkey = (uint8_t*)(itemPtr + 2);
@@ -880,7 +940,13 @@ bool GPUEngine::LaunchSEARCH_MODE_MX(std::vector<ITEM>& dataFound, bool spinWait
 		}
 	}
 
-	bool ok = queueKernel(b);
+	bool ok = true;
+	if (!boundedRun) {
+		ok = queueKernel(b);
+	} else if (remainingToQueue > 0) {
+		remainingToQueue--;
+		ok = queueKernel(b);
+	}
 	curBuf = b ^ 1;
 	return ok;
 }
@@ -900,7 +966,9 @@ bool GPUEngine::LaunchSEARCH_MODE_SX(std::vector<ITEM>& dataFound, bool spinWait
 	if (nbFound > maxFound) nbFound = maxFound;
 
 	if (nbFound > 0) {
-		CudaSafeCall(cudaMemcpy(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_X + 4, cudaMemcpyDeviceToHost));
+		cudaStream_t rbSt = (cudaStream_t)cudaReadbackStream;
+		CudaSafeCall(cudaMemcpyAsync(outputBufferPinned[b], outputBuffer[b], nbFound * ITEM_SIZE_X + 4, cudaMemcpyDeviceToHost, rbSt));
+		CudaSafeCall(cudaStreamSynchronize(rbSt));
 		for (uint32_t i = 0; i < nbFound; i++) {
 			uint32_t* itemPtr = outputBufferPinned[b] + (i * ITEM_SIZE_X32 + 1);
 			ITEM it;
@@ -913,7 +981,13 @@ bool GPUEngine::LaunchSEARCH_MODE_SX(std::vector<ITEM>& dataFound, bool spinWait
 		}
 	}
 
-	bool ok = queueKernel(b);
+	bool ok = true;
+	if (!boundedRun) {
+		ok = queueKernel(b);
+	} else if (remainingToQueue > 0) {
+		remainingToQueue--;
+		ok = queueKernel(b);
+	}
 	curBuf = b ^ 1;
 	return ok;
 }

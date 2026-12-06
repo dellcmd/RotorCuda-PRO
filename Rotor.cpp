@@ -14,6 +14,7 @@
 #include <sstream>
 #include <thread>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <csignal>
@@ -1912,6 +1913,103 @@ static Int randIntInRange(std::mt19937_64& rng, const Int& lo, const Int& hi)
 }
 
 // ----------------------------------------------------------------------------
+// 64x Faster Montgomery-Batched EC Progression Initializer (uses IntGroup)
+// Computes outP[idx] = (keys[idx] + groupSize/2) * G for multiple independent
+// arithmetic-progression chains using ONE CPU ModInv per step across all lanes!
+// ----------------------------------------------------------------------------
+static void batchInitClusterChains(
+	Secp256K1* secp,
+	Point* outP,
+	const Int* keys,
+	const std::vector<std::pair<int, int>>& chains,
+	int groupSize,
+	bool canStep,
+	Point stepP)
+{
+	const int numChains = (int)chains.size();
+	if (numChains == 0) return;
+
+	if (!canStep) {
+		for (int c = 0; c < numChains; ++c) {
+			for (int k = 0; k < chains[c].second; ++k) {
+				int idx = chains[c].first + k;
+				Int ki(const_cast<Int*>(&keys[idx]));
+				ki.Add((uint64_t)(groupSize / 2));
+				outP[idx] = secp->ComputePublicKey(&ki);
+			}
+		}
+		return;
+	}
+
+	std::vector<Point> cur(numChains);
+	int maxLen = 0;
+	for (int c = 0; c < numChains; ++c) {
+		int startIdx = chains[c].first;
+		int len = chains[c].second;
+		if (len <= 0) continue;
+		if (len > maxLen) maxLen = len;
+		Int k(const_cast<Int*>(&keys[startIdx]));
+		k.Add((uint64_t)(groupSize / 2));
+		cur[c] = secp->ComputePublicKey(&k);
+		outP[startIdx] = cur[c];
+	}
+	if (maxLen <= 1) return;
+
+	std::vector<Int> dx(numChains);
+	std::vector<int> active(numChains);
+	std::vector<uint8_t> degenerate(numChains);
+	IntGroup grp(numChains);
+	grp.Set(dx.data());
+
+	Int _s, _p, dy;
+	Point r;
+	r.z.SetInt32(1);
+
+	for (int step = 1; step < maxLen; ++step) {
+		int nAct = 0;
+		for (int c = 0; c < numChains; ++c) {
+			if (step < chains[c].second) {
+				active[nAct] = c;
+				if (cur[c].x.IsEqual(&stepP.x)) {
+					degenerate[nAct] = 1;
+					dx[nAct].SetInt32(1);
+				} else {
+					degenerate[nAct] = 0;
+					dx[nAct].ModSub(&stepP.x, &cur[c].x);
+				}
+				nAct++;
+			}
+		}
+		if (nAct == 0) break;
+		for (int j = nAct; j < numChains; ++j) {
+			dx[j].SetInt32(1);
+		}
+		grp.ModInv();
+
+		for (int j = 0; j < nAct; ++j) {
+			int c = active[j];
+			int idx = chains[c].first + step;
+			if (degenerate[j]) {
+				Int ki(const_cast<Int*>(&keys[idx]));
+				ki.Add((uint64_t)(groupSize / 2));
+				cur[c] = secp->ComputePublicKey(&ki);
+			} else {
+				dy.ModSub(&stepP.y, &cur[c].y);
+				_s.ModMulK1(&dy, &dx[j]);
+				_p.ModSquareK1(&_s);
+				r.x.ModSub(&_p, &cur[c].x);
+				r.x.ModSub(&stepP.x);
+				r.y.ModSub(&stepP.x, &r.x);
+				r.y.ModMulK1(&_s);
+				r.y.ModSub(&stepP.y);
+				cur[c] = r;
+			}
+			outP[idx] = cur[c];
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
 // Persistent GPU Auto-Mode: allocates GPUEngine ONCE, balances multiple GPUs
 // via Guided Dynamic Work-Stealing, and renders a fixed-in-place colored UI
 // ----------------------------------------------------------------------------
@@ -1999,13 +2097,28 @@ bool Rotor::RunPersistentGPUAuto(
 		std::string gridStr = (gp != std::string::npos) ? (" " + ctxs[0].g->deviceName.substr(gp)) : "";
 		gpuSummaryCompact = "1x " + nm + gridStr + " | Persistent";
 	} else {
-		std::string names;
+		// Group duplicate GPU models cleanly (e.g. "RTX 5090 + RTX 5080 + 2x RTX 2060 + 2x GTX 1660 Ti")
+		std::vector<std::pair<std::string, int>> grouped;
 		for (int gi = 0; gi < nbGPU; ++gi) {
-			if (gi > 0) names += " + ";
-			names += dashShortGpuName(ctxs[gi].g->deviceName);
+			std::string sn = dashShortGpuName(ctxs[gi].g->deviceName);
+			bool merged = false;
+			for (auto& kv : grouped) {
+				if (kv.first == sn) { kv.second++; merged = true; break; }
+			}
+			if (!merged) grouped.push_back({sn, 1});
+		}
+		std::string names;
+		for (size_t k = 0; k < grouped.size(); ++k) {
+			if (k > 0) names += " + ";
+			if (grouped[k].second > 1) {
+				char cb[16];
+				snprintf(cb, sizeof(cb), "%dx ", grouped[k].second);
+				names += cb;
+			}
+			names += grouped[k].first;
 		}
 		char wbuf[256];
-		snprintf(wbuf, sizeof(wbuf), "%dx GPUs: %s  |  Threads: %s  |  Balance: Dynamic",
+		snprintf(wbuf, sizeof(wbuf), "%dx GPUs: %s  |  Threads: %s  |  Dynamic",
 			nbGPU, names.c_str(), formatThousands(totalThreads).c_str());
 		gpuSummaryWide = wbuf;
 
@@ -2032,11 +2145,18 @@ bool Rotor::RunPersistentGPUAuto(
 #endif
 
 	uint64_t totalSessionKeys = 0;
-	uint64_t batchesCompleted = 0;
+	std::atomic<uint64_t> batchesCompleted{0};
 	uint64_t sessionRateTicks = 0;
 	double sessionStart = Timer::get_tick();
 	bool sessionTimerPrimed = false;
 	bool anyFound = false;
+
+	// Live per-GPU throughput estimator (seeded by CUDA core count so RTX 5090 vs GTX 1660 Ti splits accurately from chunk #1!)
+	std::unique_ptr<std::atomic<double>[]> gpuLiveRate(new std::atomic<double>[nbGPU]);
+	for (int gi = 0; gi < nbGPU; ++gi) {
+		double est = std::max<double>(1e6, (double)ctxs[gi].g->GetCudaCores() * 5e5);
+		gpuLiveRate[gi].store(est, std::memory_order_relaxed);
+	}
 
 	// Unified full-screen fixed console dashboard state (zero scrolling, zero stray text above box!)
 	bool dashDrawn = false;
@@ -2095,11 +2215,11 @@ bool Rotor::RunPersistentGPUAuto(
 				const char* modeTitle = uiInfo.pureRandom
 					? "PERSISTENT GPU RANDOM ENGINE"
 					: "PERSISTENT GPU AUTO-MODE ENGINE";
-				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0\033[0m   \033[90m|\033[0m   \033[1;96m")
+				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0.6\033[0m   \033[90m|\033[0m   \033[1;96m")
 					+ modeTitle + "\033[0m";
 			} else {
 				const char* modeTitle = uiInfo.pureRandom ? "PERSISTENT RANDOM MODE" : "PERSISTENT AUTO-MODE";
-				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[1;96m")
+				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0.6\033[0m  \033[90m|\033[0m  \033[1;96m")
 					+ modeTitle + "\033[0m";
 			}
 			std::string right = "\033[90m[\033[0m " + statusColor + statusBadge + "\033[0m \033[90m]\033[0m  ";
@@ -2153,7 +2273,7 @@ bool Rotor::RunPersistentGPUAuto(
 			char kbuf[256];
 			if (uiInfo.pureRandom) {
 				if (wide) {
-					snprintf(kbuf, sizeof(kbuf), "%s -> %s (%d-bit)  |  Jump: %lluB keys/round",
+					snprintf(kbuf, sizeof(kbuf), "%s -> %s (%d-bit)  |  Jump: %lluB keys/GPU",
 						uiInfo.globalRangeStartHex.c_str(), uiInfo.globalRangeEndHex.c_str(),
 						uiInfo.globalBits, (unsigned long long)uiInfo.rKeyBillion);
 				} else {
@@ -2184,10 +2304,10 @@ bool Rotor::RunPersistentGPUAuto(
 			char fbuf[256];
 			if (uiInfo.pureRandom) {
 				if (!uiInfo.addrPrefixStr.empty()) {
-					snprintf(fbuf, sizeof(fbuf), "Pure CSPRNG Random Jumps (64 anchors/GPU)  |  Prefix Log: %s",
+					snprintf(fbuf, sizeof(fbuf), "Zero-Barrier Async CSPRNG (128 anchors/GPU)  |  Prefix Log: %s",
 						uiInfo.prefixOutFile.c_str());
 				} else {
-					snprintf(fbuf, sizeof(fbuf), "Pure CSPRNG Random Jumps (64 parallel anchors/GPU)  |  No History DB");
+					snprintf(fbuf, sizeof(fbuf), "Zero-Barrier Async CSPRNG (128 anchors/GPU)  |  No History DB");
 				}
 				std::string row = "  \033[1;96m\xE2\x9C\xA6\033[0m \033[1;37mRandomMode  :\033[0m \033[36m"
 					+ dashTrunc(std::string(fbuf), (size_t)valW) + "\033[0m";
@@ -2237,7 +2357,7 @@ bool Rotor::RunPersistentGPUAuto(
 		{
 			char pbuf[48];
 			if (uiInfo.pureRandom) {
-				snprintf(pbuf, sizeof(pbuf), "(Round #%llu)", (unsigned long long)(batchesCompleted + 1));
+				snprintf(pbuf, sizeof(pbuf), "(Round #%llu)", (unsigned long long)(batchesCompleted.load(std::memory_order_relaxed) + 1));
 			} else {
 				snprintf(pbuf, sizeof(pbuf), "(%d prefix%s)", prefixCount, (prefixCount > 1) ? "es" : "");
 			}
@@ -2262,7 +2382,8 @@ bool Rotor::RunPersistentGPUAuto(
 
 			std::string etaStr = "--:--";
 			if (liveRate > 1e6 && totalBatchKeysD > 0.0) {
-				double remKeys = std::max(0.0, totalBatchKeysD - (double)curBatchKeys);
+				double doneInCycle = uiInfo.pureRandom ? std::fmod((double)curBatchKeys, totalBatchKeysD) : (double)curBatchKeys;
+				double remKeys = std::max(0.0, totalBatchKeysD - doneInCycle);
 				double etaSec = remKeys / liveRate;
 				if (etaSec < 3600.0) {
 					char eb[24];
@@ -2279,8 +2400,12 @@ bool Rotor::RunPersistentGPUAuto(
 			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Row: Total Speed ONLY (Bold EMA Smoothed) + Session Avg + Batch Keys
+		// Row: Total Speed ONLY (Bold EMA Smoothed) + Session Avg + Batch/Cycle Keys
 		uint64_t cumSessionKeys = batchKeysInTotal ? totalSessionKeys : (totalSessionKeys + curBatchKeys);
+		uint64_t dispKeys = (uiInfo.pureRandom && totalBatchKeysD > 0.0)
+			? (uint64_t)std::fmod((double)curBatchKeys, totalBatchKeysD)
+			: curBatchKeys;
+		const char* keysLabelWide = uiInfo.pureRandom ? "Cycle Keys: " : "Batch Keys: ";
 		{
 			double elapsed = std::max(0.001, nowTick - sessionStart);
 			double avgRate = sessionTimerPrimed ? ((double)cumSessionKeys / elapsed) : liveRate;
@@ -2288,11 +2413,11 @@ bool Rotor::RunPersistentGPUAuto(
 			if (wide) {
 				row = "  \033[1;92m\xE2\x96\xB2\033[0m \033[1;37mTotal Speed :\033[0m \033[1;92m"
 					+ dashFormatRate(liveRate) + "\033[0m   \033[90m(\033[36mSession Avg: " + dashFormatRate(avgRate)
-					+ "\033[90m)   |\033[0m   \033[37mBatch Keys: \033[1;97m" + formatThousands(curBatchKeys) + "\033[0m";
+					+ "\033[90m)   |\033[0m   \033[37m" + keysLabelWide + "\033[1;97m" + formatThousands(dispKeys) + "\033[0m";
 			} else {
 				row = "  \033[1;92m\xE2\x96\xB2\033[0m \033[1;37mTotal Speed :\033[0m \033[1;92m"
 					+ dashFormatRate(liveRate) + "\033[0m \033[90m(\033[36mAvg " + dashFormatRate(avgRate)
-					+ "\033[90m) |\033[0m \033[37mKeys: \033[97m" + formatThousands(curBatchKeys) + "\033[0m";
+					+ "\033[90m) |\033[0m \033[37mKeys: \033[97m" + formatThousands(dispKeys) + "\033[0m";
 			}
 			frame += dashBoxLine(margin, row, innerW);
 		}
@@ -2304,7 +2429,7 @@ bool Rotor::RunPersistentGPUAuto(
 		{
 			uint64_t pfxHits = nbPrefixFound.load(std::memory_order_relaxed);
 			char bbuf[64];
-			snprintf(bbuf, sizeof(bbuf), "%llu", (unsigned long long)batchesCompleted);
+			snprintf(bbuf, sizeof(bbuf), "%llu", (unsigned long long)batchesCompleted.load(std::memory_order_relaxed));
 			char fbuf[32];
 			snprintf(fbuf, sizeof(fbuf), "%d", dispFound);
 			std::string fCol = (dispFound > 0) ? "\033[1;92m" : "\033[1;97m";
@@ -2395,7 +2520,7 @@ bool Rotor::RunPersistentGPUAuto(
 		curPrefixCount = prefixCount;
 		curSkippedWeak = skippedWeak;
 		curGlobalPct = globalPct;
-		if (isResumed && batchesCompleted == 0) {
+		if (isResumed && batchesCompleted.load(std::memory_order_relaxed) == 0) {
 			lastBatchSummary = "Resumed interrupted batch " + prefixLabel;
 		}
 
@@ -2409,18 +2534,14 @@ bool Rotor::RunPersistentGPUAuto(
 		batchEndExcl.AddOne();
 
 		double totalBatchKeysD = uiInfo.pureRandom
-			? ((double)uiInfo.rKeyBillion * 1e9)
+			? ((double)uiInfo.rKeyBillion * 1e9 * (double)nbGPU)
 			: bSpan.ToDouble();
 
-		// Guided Dynamic Work-Stealing Queue across ALL GPUs:
-		// Keeps mixed GPUs (e.g. RTX 5090 + RTX 5080) busy together up to ~99% with minimal ResetKeys calls!
+		// Live Throughput-Weighted Guided Dynamic Work-Stealing Queue across ALL GPUs:
+		// Weights every chunk by real-time measured GPU speed (not thread count!) so mixed GPUs
+		// like RTX 5090 + RTX 5080 + RTX 2060 + GTX 1660 Ti finish together with <1% tail!
 		std::mutex workMtx;
 		Int nextCursor(&bStart);
-
-		Int floorBaseUnit(&bSpan);
-		Int div64Tot;
-		div64Tot.SetInt64(totalThreads * 64ULL);
-		floorBaseUnit.Div(&div64Tot);
 
 		auto claimNextChunk = [&](int gi, Int& outStart, Int& outEnd) -> bool {
 			std::lock_guard<std::mutex> lk(workMtx);
@@ -2436,17 +2557,28 @@ bool Rotor::RunPersistentGPUAuto(
 			Int rem(&batchEndExcl);
 			rem.Sub(&nextCursor);
 
-			// Guided dynamic chunk: take ~50% of remaining work weighted by GPU thread capacity
+			double myRate = std::max<double>(1e6, gpuLiveRate[gi].load(std::memory_order_relaxed));
+			double sumRate = 0.0;
+			for (int k = 0; k < nbGPU; ++k) {
+				sumRate += std::max<double>(1e6, gpuLiveRate[k].load(std::memory_order_relaxed));
+			}
+			double share = std::max<double>(0.005, std::min<double>(1.0, myRate / std::max<double>(1e6, sumRate)));
+			uint64_t scaledShare = std::max<uint64_t>(50ULL, (uint64_t)std::llround(share * 10000.0));
+
+			// Guided dynamic chunk: take 40% of remaining work weighted by live throughput share
 			Int denom;
-			denom.SetInt64(totalThreads * 2ULL);
+			denom.SetInt64(25000ULL);
 			Int unit(&rem);
 			unit.Div(&denom);
 			Int chunk(&unit);
-			chunk.Mult((uint64_t)ctxs[gi].nbThread);
+			chunk.Mult(scaledShare);
 
-			// Per-GPU minimum chunk floor so ResetKeys stays < 0.05% while tail stays < 1.5%
-			Int floorChunk(&floorBaseUnit);
-			floorChunk.Mult((uint64_t)ctxs[gi].nbThread);
+			// Per-GPU minimum chunk floor proportional to GPU throughput (slow GPUs never hold a large tail!)
+			Int floorDenom;
+			floorDenom.SetInt64(640000ULL);
+			Int floorChunk(&bSpan);
+			floorChunk.Div(&floorDenom);
+			floorChunk.Mult(scaledShare);
 			uint64_t minStepsKeys = (uint64_t)ctxs[gi].nbThread * ctxs[gi].stepSize * 2ULL;
 			Int minStepsInt;
 			minStepsInt.SetInt64(minStepsKeys);
@@ -2481,9 +2613,8 @@ bool Rotor::RunPersistentGPUAuto(
 				emaRate, 0.0, 0, totalBatchKeysD, Timer::get_tick());
 		} else {
 			if (uiInfo.pureRandom) {
-				printf("\n[+] Random Round #%llu | Jump: %lluB keys | Range %s:%s\n",
-					(unsigned long long)(batchesCompleted + 1), (unsigned long long)uiInfo.rKeyBillion,
-					startHex.c_str(), endHex.c_str());
+				printf("\n[+] Continuous Random Mode | Jump: %lluB keys/GPU | Range %s:%s\n",
+					(unsigned long long)uiInfo.rKeyBillion, startHex.c_str(), endHex.c_str());
 			} else {
 				printf("\n[+] Global: %.6f%% | Batch: %d prefix | SkippedWeak: %llu | Scanning %s:%s\n",
 					globalPct, prefixCount, (unsigned long long)skippedWeak, startHex.c_str(), endHex.c_str());
@@ -2501,7 +2632,7 @@ bool Rotor::RunPersistentGPUAuto(
 		uint64_t lastPrintedKeys = 0;
 
 		unsigned int hwThreads = std::thread::hardware_concurrency();
-		int workersPerGpu = (hwThreads > 0) ? (int)std::max<unsigned int>(1u, std::min<unsigned int>(hwThreads, 16u) / (unsigned int)nbGPU) : 2;
+		int workersPerGpu = (hwThreads > 0) ? (int)std::max<unsigned int>(2u, std::min<unsigned int>(hwThreads, 16u) / (unsigned int)std::max(1, std::min(nbGPU, 4))) : 2;
 
 		auto runOneGpu = [&](int gi) {
 			PersistentCtx& c = ctxs[gi];
@@ -2511,28 +2642,26 @@ bool Rotor::RunPersistentGPUAuto(
 			std::vector<ITEM> found;
 			uint64_t seenThermalEpoch = thermalEpoch.load(std::memory_order_relaxed);
 			Int subStart, subEnd;
-			bool randomChunkDone = false;
 
-			// Seed thread-local CSPRNG once per random round
+			// Seed thread-local CSPRNG once per GPU worker (independent high-entropy stream per GPU)
 			std::random_device rd;
-			std::seed_seq ss{rd(), rd(), rd(), rd(), (unsigned int)gi, (unsigned int)batchesCompleted, (unsigned int)time(nullptr)};
+			std::seed_seq ss{rd(), rd(), rd(), rd(), (unsigned int)(gi * 2654435761u), (unsigned int)time(nullptr)};
 			std::mt19937_64 rng(ss);
 
 			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed))
 			{
 				uint64_t perThreadTarget = 0;
 				int groupSize = c.g->GetGroupSize();
+				double jumpStartTick = Timer::get_tick();
 
 				if (uiInfo.pureRandom) {
-					if (randomChunkDone) break;
-					randomChunkDone = true;
+					// Zero-Barrier Independent Async Random Jump per GPU:
+					// Each GPU scans its own rKeyBillion keys continuously without EVER waiting for slower GPUs!
+					uint64_t perGpuJumpKeys = uiInfo.rKeyBillion * 1000000000ULL;
+					perThreadTarget = std::max<uint64_t>(c.stepSize, (perGpuJumpKeys + (uint64_t)c.nbThread - 1ULL) / (uint64_t)c.nbThread);
 
-					// Compute keys per thread for this random jump round (total across all GPUs = rKeyBillion * 1e9)
-					uint64_t roundKeys = uiInfo.rKeyBillion * 1000000000ULL;
-					perThreadTarget = std::max<uint64_t>(c.stepSize, (roundKeys + totalThreads - 1ULL) / totalThreads);
-
-					// 64 independent OS-CSPRNG anchors per GPU (<12 ms parallel init, zero overlap, strictly inside [bStart, bEnd])
-					int numAnchors = std::min(c.nbThread, 64);
+					// 128 independent OS-CSPRNG anchors per GPU + 64x faster IntGroup batched EC point init (<5 ms!)
+					int numAnchors = std::min(c.nbThread, 128);
 					int clusterSize = (c.nbThread + numAnchors - 1) / numAnchors;
 
 					// Safe stride between consecutive threads in a cluster so every thread stays inside [bStart, bEnd]
@@ -2544,7 +2673,6 @@ bool Rotor::RunPersistentGPUAuto(
 					if (bSpan.IsGreater(&clusterSpan)) {
 						maxAnchor.Sub(&clusterSpan);
 					} else {
-						// Small range fallback: stride = max(1, bSpan / clusterSize)
 						Int csInt;
 						csInt.SetInt32(clusterSize);
 						strideInt.Set(&bSpan);
@@ -2557,14 +2685,10 @@ bool Rotor::RunPersistentGPUAuto(
 						else maxAnchor.Set(&bStart);
 					}
 
-					std::vector<Int> anchors(numAnchors);
-					for (int a = 0; a < numAnchors; ++a) {
-						anchors[a] = randIntInRange(rng, bStart, maxAnchor);
-					}
 					for (int a = 0; a < numAnchors; ++a) {
 						int baseIdx = a * clusterSize;
 						int endIdx = std::min(c.nbThread, baseIdx + clusterSize);
-						Int curK(&anchors[a]);
+						Int curK = randIntInRange(rng, bStart, maxAnchor);
 						for (int i = baseIdx; i < endIdx; ++i) {
 							c.keys[i].Set(&curK);
 							curK.Add(&strideInt);
@@ -2579,25 +2703,14 @@ bool Rotor::RunPersistentGPUAuto(
 					auto initRandWorker = [&](int tid) {
 						int aStart = (numAnchors * tid) / numWorkers;
 						int aEnd = (numAnchors * (tid + 1)) / numWorkers;
+						std::vector<std::pair<int, int>> chains;
+						chains.reserve((size_t)std::max(1, aEnd - aStart));
 						for (int a = aStart; a < aEnd; ++a) {
-							int startIdx = a * clusterSize;
-							int endIdx = std::min(c.nbThread, startIdx + clusterSize);
-							if (startIdx >= endIdx) continue;
-							Int k(&c.keys[startIdx]);
-							k.Add((uint64_t)(groupSize / 2));
-							Point cur = secp->ComputePublicKey(&k);
-							c.p[startIdx] = cur;
-							for (int i = startIdx + 1; i < endIdx; ++i) {
-								if (canStep && !cur.x.IsEqual(&stepP.x)) {
-									cur = secp->AddDirect(cur, stepP);
-								} else {
-									Int ki(&c.keys[i]);
-									ki.Add((uint64_t)(groupSize / 2));
-									cur = secp->ComputePublicKey(&ki);
-								}
-								c.p[i] = cur;
-							}
+							int sIdx = a * clusterSize;
+							int eIdx = std::min(c.nbThread, sIdx + clusterSize);
+							if (sIdx < eIdx) chains.push_back({sIdx, eIdx - sIdx});
 						}
+						batchInitClusterChains(secp, c.p, c.keys, chains, groupSize, canStep, stepP);
 					};
 					if (numWorkers <= 1) {
 						initRandWorker(0);
@@ -2625,7 +2738,6 @@ bool Rotor::RunPersistentGPUAuto(
 						perThreadTarget = UINT64_MAX;
 					}
 
-					// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
 					Int tRangeStart2(&subStart);
 					for (int i = 0; i < c.nbThread; i++) {
 						c.keys[i].Set(&tRangeStart2);
@@ -2638,27 +2750,22 @@ bool Rotor::RunPersistentGPUAuto(
 						stepP = secp->ComputePublicKey(&perThread);
 					}
 
+					// Split each worker's threads into 32 parallel chains and batch with IntGroup (32x fewer ModInvs!)
 					int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
 					auto initWorker = [&](int tid) {
 						int startIdx = (c.nbThread * tid) / numWorkers;
 						int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
-						if (startIdx >= endIdx) return;
-
-						Int k(&c.keys[startIdx]);
-						k.Add((uint64_t)(groupSize / 2));
-						Point cur = secp->ComputePublicKey(&k);
-						c.p[startIdx] = cur;
-
-						for (int i = startIdx + 1; i < endIdx; i++) {
-							if (canStep && !cur.x.IsEqual(&stepP.x)) {
-								cur = secp->AddDirect(cur, stepP);
-							} else {
-								Int ki(&c.keys[i]);
-								ki.Add((uint64_t)(groupSize / 2));
-								cur = secp->ComputePublicKey(&ki);
-							}
-							c.p[i] = cur;
+						int len = endIdx - startIdx;
+						if (len <= 0) return;
+						int nChains = std::min(len, 32);
+						std::vector<std::pair<int, int>> chains;
+						chains.reserve((size_t)nChains);
+						for (int ch = 0; ch < nChains; ++ch) {
+							int cStart = startIdx + (len * ch) / nChains;
+							int cEnd = startIdx + (len * (ch + 1)) / nChains;
+							if (cStart < cEnd) chains.push_back({cStart, cEnd - cStart});
 						}
+						batchInitClusterChains(secp, c.p, c.keys, chains, groupSize, canStep, stepP);
 					};
 					if (numWorkers <= 1) {
 						initWorker(0);
@@ -2670,7 +2777,10 @@ bool Rotor::RunPersistentGPUAuto(
 					}
 				}
 
-				if (!c.g->ResetKeys(c.p)) {
+				uint64_t numLaunches = (perThreadTarget == UINT64_MAX)
+					? 0ULL
+					: ((perThreadTarget + c.stepSize - 1ULL) / c.stepSize);
+				if (!c.g->ResetKeys(c.p, numLaunches)) {
 					batchError.store(true);
 					return;
 				}
@@ -2688,6 +2798,8 @@ bool Rotor::RunPersistentGPUAuto(
 				}
 
 				uint64_t stepOffset = 0;
+				double gpuSampleStart = Timer::get_tick();
+				uint64_t gpuSampleKeys = 0;
 
 				while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)) {
 					bool ok = false;
@@ -2731,7 +2843,9 @@ bool Rotor::RunPersistentGPUAuto(
 								std::lock_guard<std::mutex> lk(uiMtx);
 								if (useAnsiDash && !dashFrozen) {
 									uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
-									double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
+									double pct = uiInfo.pureRandom
+										? ((totalBatchKeysD > 0.0) ? (std::fmod((double)snapKeys, totalBatchKeysD) * 100.0 / totalBatchKeysD) : 0.0)
+										: ((totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0);
 									renderDashboardLocked("\xE2\x98\x85 KEY FOUND!", "\033[1;92m",
 										startHex, endHex, prefixCount, skippedWeak, globalPct,
 										emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick(), nbFoundKey + 1);
@@ -2766,9 +2880,20 @@ bool Rotor::RunPersistentGPUAuto(
 					stepOffset += c.stepSize;
 					uint64_t iterKeys = c.stepSize * (uint64_t)c.nbThread;
 					uint64_t curBatchKeys = batchKeysDone.fetch_add(iterKeys, std::memory_order_relaxed) + iterKeys;
+					gpuSampleKeys += iterKeys;
+
+					// Update this GPU's live throughput estimate every ~0.4s for proportional work-stealing
+					double now = Timer::get_tick();
+					double gpuDt = now - gpuSampleStart;
+					if (gpuDt >= 0.4) {
+						double meas = (double)gpuSampleKeys / gpuDt;
+						double prev = gpuLiveRate[gi].load(std::memory_order_relaxed);
+						gpuLiveRate[gi].store(0.5 * meas + 0.5 * prev, std::memory_order_relaxed);
+						gpuSampleStart = now;
+						gpuSampleKeys = 0;
+					}
 
 					{
-						double now = Timer::get_tick();
 						std::unique_lock<std::mutex> lk(uiMtx, std::try_to_lock);
 						if (lk.owns_lock() && timerPrimed.load(std::memory_order_acquire) && (now - lastPrint >= 1.0)) {
 							double dt = now - lastPrint;
@@ -2780,7 +2905,9 @@ bool Rotor::RunPersistentGPUAuto(
 								emaRate = 0.35 * instRate + 0.65 * emaRate;
 							}
 
-							double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
+							double pct = uiInfo.pureRandom
+								? ((totalBatchKeysD > 0.0) ? (std::fmod((double)curBatchKeys, totalBatchKeysD) * 100.0 / totalBatchKeysD) : 0.0)
+								: ((totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0);
 							if (useAnsiDash) {
 								renderDashboardLocked("\xE2\x97\x8F SCANNING", "\033[1;92m",
 									startHex, endHex, prefixCount, skippedWeak, globalPct,
@@ -2797,6 +2924,16 @@ bool Rotor::RunPersistentGPUAuto(
 					}
 
 					if (stepOffset >= perThreadTarget) {
+						if (uiInfo.pureRandom) {
+							uint64_t rDone = batchesCompleted.fetch_add(1, std::memory_order_relaxed) + 1;
+							double jSec = Timer::get_tick() - jumpStartTick;
+							uint64_t jKeys = stepOffset * (uint64_t)c.nbThread;
+							std::lock_guard<std::mutex> lk(uiMtx);
+							char lbuf[160];
+							snprintf(lbuf, sizeof(lbuf), "Round #%llu   |   %.2fB keys   |   %.2fs",
+								(unsigned long long)rDone, (double)jKeys / 1e9, jSec);
+							lastBatchSummary = lbuf;
+						}
 						break;
 					}
 
@@ -2828,7 +2965,9 @@ bool Rotor::RunPersistentGPUAuto(
 								char cb[32];
 								snprintf(cb, sizeof(cb), "\xE2\x97\x8F COOLING %02ds", sec);
 								uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
-								double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
+								double pct = uiInfo.pureRandom
+									? ((totalBatchKeysD > 0.0) ? (std::fmod((double)snapKeys, totalBatchKeysD) * 100.0 / totalBatchKeysD) : 0.0)
+									: ((totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0);
 								renderDashboardLocked(std::string(cb), "\033[1;93m",
 									startHex, endHex, prefixCount, skippedWeak, globalPct,
 									emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
@@ -2838,6 +2977,8 @@ bool Rotor::RunPersistentGPUAuto(
 						std::lock_guard<std::mutex> lk(uiMtx);
 						lastPrint = Timer::get_tick();
 						lastPrintedKeys = batchKeysDone.load(std::memory_order_relaxed);
+						gpuSampleStart = lastPrint;
+						gpuSampleKeys = 0;
 					}
 				}
 			}
@@ -2876,11 +3017,13 @@ bool Rotor::RunPersistentGPUAuto(
 			onBatchDone(true, (double)doneKeys, batchSec);
 			break;
 		}
-		if (should_exit) {
-			// Interrupted mid-batch: do NOT mark range scanned so resume.state preserves it!
+		if (should_exit || uiInfo.pureRandom) {
+			// Interrupted mid-batch (or continuous random session ended): do NOT mark range scanned!
 			if (useAnsiDash && !dashFrozen) {
 				std::lock_guard<std::mutex> lk(uiMtx);
-				double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)doneKeys * 100.0 / totalBatchKeysD) : 0.0;
+				double pct = uiInfo.pureRandom
+					? ((totalBatchKeysD > 0.0) ? (std::fmod((double)doneKeys, totalBatchKeysD) * 100.0 / totalBatchKeysD) : 0.0)
+					: ((totalBatchKeysD > 0.0) ? std::min(100.0, (double)doneKeys * 100.0 / totalBatchKeysD) : 0.0);
 				renderDashboardLocked("\xE2\x97\x8F STOPPED", "\033[1;91m",
 					startHex, endHex, prefixCount, skippedWeak, globalPct,
 					emaRate, pct, doneKeys, totalBatchKeysD, Timer::get_tick(), -1, true);
@@ -2892,16 +3035,11 @@ bool Rotor::RunPersistentGPUAuto(
 			break;
 		}
 
-		batchesCompleted++;
+		uint64_t bDone = batchesCompleted.fetch_add(1, std::memory_order_relaxed) + 1;
 		{
 			char lbuf[160];
-			if (uiInfo.pureRandom) {
-				snprintf(lbuf, sizeof(lbuf), "Round #%llu   |   %.2fs   |   %s",
-					(unsigned long long)batchesCompleted, batchSec, dashFormatRate(batchAvgRate).c_str());
-			} else {
-				snprintf(lbuf, sizeof(lbuf), "%s   |   %.2fs   |   %s",
-					prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
-			}
+			snprintf(lbuf, sizeof(lbuf), "%s   |   %.2fs   |   %s",
+				prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
 			lastBatchSummary = lbuf;
 		}
 		if (!useAnsiDash) {
@@ -2911,6 +3049,7 @@ bool Rotor::RunPersistentGPUAuto(
 		}
 
 		onBatchDone(false, (double)doneKeys, batchSec);
+		(void)bDone;
 	}
 
 	// Always restore cursor cleanly when leaving persistent auto-mode

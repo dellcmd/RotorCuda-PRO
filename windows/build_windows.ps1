@@ -68,20 +68,32 @@ $nvccVersionOut = (& $NvccExe --version | Out-String)
 Write-Host $nvccVersionOut.Trim()
 
 # 3. Configure Universal Multi-GPU Fat Binary (GTX 9xx/10xx/16xx + RTX 20xx/30xx/40xx/50xx)
-$archArgs = @(
-    "-gencode=arch=compute_52,code=sm_52",
-    "-gencode=arch=compute_61,code=sm_61",
-    "-gencode=arch=compute_70,code=sm_70",
-    "-gencode=arch=compute_75,code=sm_75",
-    "-gencode=arch=compute_80,code=sm_80",
-    "-gencode=arch=compute_86,code=sm_86",
-    "-gencode=arch=compute_89,code=sm_89",
-    "-gencode=arch=compute_89,code=compute_89"
-)
-if ($nvccVersionOut -match 'release 12\.[89]|release 13\.') {
-    Write-Host "[*] CUDA 12.8+ detected - adding native RTX 50xx Blackwell sm_120 target!"
-    $archArgs += "-gencode=arch=compute_120,code=sm_120"
-    $archArgs += "-gencode=arch=compute_120,code=compute_120"
+if ($nvccVersionOut -match 'release 13\.') {
+    Write-Host "[*] CUDA 13.x detected - building sm_75..sm_89 + native RTX 50xx Blackwell sm_120!"
+    $archArgs = @(
+        "-gencode=arch=compute_75,code=sm_75",
+        "-gencode=arch=compute_80,code=sm_80",
+        "-gencode=arch=compute_86,code=sm_86",
+        "-gencode=arch=compute_89,code=sm_89",
+        "-gencode=arch=compute_120,code=sm_120",
+        "-gencode=arch=compute_120,code=compute_120"
+    )
+} else {
+    $archArgs = @(
+        "-gencode=arch=compute_52,code=sm_52",
+        "-gencode=arch=compute_61,code=sm_61",
+        "-gencode=arch=compute_70,code=sm_70",
+        "-gencode=arch=compute_75,code=sm_75",
+        "-gencode=arch=compute_80,code=sm_80",
+        "-gencode=arch=compute_86,code=sm_86",
+        "-gencode=arch=compute_89,code=sm_89",
+        "-gencode=arch=compute_89,code=compute_89"
+    )
+    if ($nvccVersionOut -match 'release 12\.[89]') {
+        Write-Host "[*] CUDA 12.8+ detected - adding native RTX 50xx Blackwell sm_120 target!"
+        $archArgs += "-gencode=arch=compute_120,code=sm_120"
+        $archArgs += "-gencode=arch=compute_120,code=compute_120"
+    }
 }
 
 if (Test-Path "obj_win") { Remove-Item -Recurse -Force "obj_win" }

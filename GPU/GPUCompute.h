@@ -29,10 +29,12 @@ __device__ __constant__ uint64_t c_2Gnx[4];
 __device__ __constant__ uint64_t c_2Gny[4];
 __device__ __constant__ uint64_t c_Gx[(GRP_SIZE / 2) * 4];
 __device__ __constant__ uint64_t c_Gy[(GRP_SIZE / 2) * 4];
-#define GEN_GX(idx) (c_Gx + 4 * (idx))
-#define GEN_GY(idx) (c_Gy + 4 * (idx))
-#define GEN_2GNX    c_2Gnx
-#define GEN_2GNY    c_2Gny
+__device__ __constant__ uint64_t c_Gny[(GRP_SIZE / 2) * 4];
+#define GEN_GX(idx)  (c_Gx + 4 * (idx))
+#define GEN_GY(idx)  (c_Gy + 4 * (idx))
+#define GEN_GNY(idx) (c_Gny + 4 * (idx))
+#define GEN_2GNX     c_2Gnx
+#define GEN_2GNY     c_2Gny
 #else
 #define USE_CONST_GEN 0
 #define GEN_GX(idx) (Gx + 4 * (idx))
@@ -554,7 +556,10 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 	uint32_t maxFound, uint32_t* out)
 {
 	uint64_t subp[GRP_SIZE / 2 + 1][4];
-	uint64_t sx[4], sy[4], pyn[4];
+	uint64_t sx[4], sy[4];
+#if !USE_CONST_GEN
+	uint64_t pyn[4];
+#endif
 	uint64_t px[4], py[4], dy[4], _s[4], _p2[4];
 	uint64_t inv[4], d[4];
 	uint64_t inverse[5];
@@ -586,7 +591,9 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 		if (_CheckHash160CompSA_Core<PFX_MODE>(sx, (uint8_t)(sy[0] & 1), matchH))
 			ReportMatchSA(matchH, base_incr + N, maxFound, out);
 
+#if !USE_CONST_GEN
 		ModNeg256(pyn, sy);
+#endif
 
 		_ModMult(inv, subp[N - 1], inverse);
 		ModSub256(d, GEN_2GNX, sx);
@@ -607,6 +614,17 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 		ModSub256(d, GEN_GX(N - 1), sx);
 		_ModMult(inverse, d);
 
+#if USE_CONST_GEN
+		ModSub256(dy, GEN_GNY(N - 1), sy);
+		_ModMult(_s, dy, inv);
+		_ModSqr(_p2, _s);
+		ModSub256(px, _p2, sx);
+		ModSub256(px, GEN_GX(N - 1));
+		ModSub256(py, sx, px);
+		_ModMult(py, _s);
+		if (_CheckHash160CompSA_Core<PFX_MODE>(px, ModSub256isOdd(py, sy), matchH))
+			ReportMatchSA(matchH, base_incr, maxFound, out);
+#else
 		ModSub256(dy, pyn, GEN_GY(N - 1));
 		_ModMult(_s, dy, inv);
 		_ModSqr(_p2, _s);
@@ -614,9 +632,9 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 		ModSub256(px, GEN_GX(N - 1));
 		ModSub256(py, px, GEN_GX(N - 1));
 		_ModMult(py, _s);
-		ModSub256(py, GEN_GY(N - 1), py);
-		if (_CheckHash160CompSA_Core<PFX_MODE>(px, (uint8_t)(py[0] & 1), matchH))
+		if (_CheckHash160CompSA_Core<PFX_MODE>(px, ModSub256isOdd(GEN_GY(N - 1), py), matchH))
 			ReportMatchSA(matchH, base_incr, maxFound, out);
+#endif
 
 #pragma unroll 1
 		for (int i = N - 2; i >= 0; i--) {
@@ -628,17 +646,29 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 				Load256(inv, inverse);
 			}
 
+			// Positive half: P + (i+1)*G
 			ModSub256(dy, GEN_GY(i), sy);
 			_ModMult(_s, dy, inv);
 			_ModSqr(_p2, _s);
 			ModSub256(px, _p2, sx);
 			ModSub256(px, GEN_GX(i));
-			ModSub256(py, GEN_GX(i), px);
+			ModSub256(py, sx, px);
 			_ModMult(py, _s);
-			ModSub256(py, GEN_GY(i));
-			if (_CheckHash160CompSA_Core<PFX_MODE>(px, (uint8_t)(py[0] & 1), matchH))
+			if (_CheckHash160CompSA_Core<PFX_MODE>(px, ModSub256isOdd(py, sy), matchH))
 				ReportMatchSA(matchH, base_incr + N + (i + 1), maxFound, out);
 
+			// Negative half: P - (i+1)*G
+#if USE_CONST_GEN
+			ModSub256(dy, GEN_GNY(i), sy);
+			_ModMult(_s, dy, inv);
+			_ModSqr(_p2, _s);
+			ModSub256(px, _p2, sx);
+			ModSub256(px, GEN_GX(i));
+			ModSub256(py, sx, px);
+			_ModMult(py, _s);
+			if (_CheckHash160CompSA_Core<PFX_MODE>(px, ModSub256isOdd(py, sy), matchH))
+				ReportMatchSA(matchH, base_incr + N - (i + 1), maxFound, out);
+#else
 			ModSub256(dy, pyn, GEN_GY(i));
 			_ModMult(_s, dy, inv);
 			_ModSqr(_p2, _s);
@@ -646,9 +676,9 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA_T(uint64_t* startx, uint64_t* star
 			ModSub256(px, GEN_GX(i));
 			ModSub256(py, px, GEN_GX(i));
 			_ModMult(py, _s);
-			ModSub256(py, GEN_GY(i), py);
-			if (_CheckHash160CompSA_Core<PFX_MODE>(px, (uint8_t)(py[0] & 1), matchH))
+			if (_CheckHash160CompSA_Core<PFX_MODE>(px, ModSub256isOdd(GEN_GY(i), py), matchH))
 				ReportMatchSA(matchH, base_incr + N - (i + 1), maxFound, out);
+#endif
 		}
 
 		Load256(sx, subp[N]);
