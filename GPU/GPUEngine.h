@@ -113,6 +113,7 @@ private:
 	int nbThreadPerGroup = 0;
 	int gpuId = -1;
 	int pfxRangeCount = 0;
+	int pfxFastMode = 0; // 0=none, 1=exact 1-range w0, 2=exact 2-range w0, 3=general range
 
 	uint32_t* inputHashORxpoint = nullptr;
 	uint32_t* inputHashORxpointPinned = nullptr;

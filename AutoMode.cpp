@@ -27,6 +27,8 @@
 
 using namespace std;
 
+extern bool gAutoDashboardActive;
+
 static inline int portable_popcount64(unsigned long long x) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_popcountll(x);
@@ -278,7 +280,7 @@ class SmartHistoryManager {
 public:
     SmartHistoryManager(const string& fp, int pLen,
                         unsigned long long gMin, unsigned long long gMax,
-                        double edgeSkipPct, int fLevel)
+                        double edgeSkipPct, int fLevel, bool quiet = false)
         : filepath(fp), prefixLen(pLen),
           globalMin(gMin), globalMax(gMax), filterLevel(fLevel)
     {
@@ -308,10 +310,10 @@ public:
         minPop = max(0, (int)floor(mu - 2.2 * sigma));
         maxPop = min(randBits, (int)ceil(mu + 2.2 * sigma));
 
-        load();
+        load(quiet);
     }
 
-    void load() {
+    void load(bool quiet = false) {
         intervals.clear();
         FILE* fp = fopen(filepath.c_str(), "r");
         if (fp) {
@@ -328,11 +330,13 @@ public:
         }
         merge_intervals();
         rebuild_gaps();
-        printf("  [*] History loaded: %zu merged intervals (%.4f%% covered) | Active gaps: %zu\n",
-               intervals.size(), get_progress(), gaps.size());
-        printf("  [*] Effective prefix range: %s -> %s (Varying bits: %d, Hamming window: [%d..%d])\n",
-               u64_to_hex(effMin, prefixLen).c_str(), u64_to_hex(effMax, prefixLen).c_str(),
-               portable_popcount64(randBitMask), minPop, maxPop);
+        if (!quiet) {
+            printf("  [*] History loaded: %zu merged intervals (%.4f%% covered) | Active gaps: %zu\n",
+                   intervals.size(), get_progress(), gaps.size());
+            printf("  [*] Effective prefix range: %s -> %s (Varying bits: %d, Hamming window: [%d..%d])\n",
+                   u64_to_hex(effMin, prefixLen).c_str(), u64_to_hex(effMax, prefixLen).c_str(),
+                   portable_popcount64(randBitMask), minPop, maxPop);
+        }
     }
 
     // Fast O(1) append after each completed batch; full atomic compact every 50 batches or on exit
@@ -434,6 +438,13 @@ public:
     }
 
     uint64_t get_skipped_weak() const { return totalSkippedWeak; }
+    size_t get_interval_count() const { return intervals.size(); }
+    size_t get_gap_count() const { return gaps.size(); }
+    string get_eff_min_hex() const { return u64_to_hex(effMin, prefixLen); }
+    string get_eff_max_hex() const { return u64_to_hex(effMax, prefixLen); }
+    int get_varying_bits() const { return portable_popcount64(randBitMask); }
+    int get_min_pop() const { return minPop; }
+    int get_max_pop() const { return maxPop; }
 };
 
 // ============================================================================
@@ -562,28 +573,32 @@ int AutoMode::run(int argc, char** argv,
     unsigned long long globalMin = hex_to_u64(rStartHex.substr(0, prefixLen));
     unsigned long long globalMax = hex_to_u64(rEndHex.substr(0, prefixLen));
 
-    printf("\n==============================================================================\n");
-    if (cfg.pureRandom) {
-        printf("  Rotor-Cuda PRO - Persistent GPU Random Mode (CSPRNG Jumps)\n");
+    bool interactiveDash = useGpu && Rotor::InitConsoleUI();
+
+    if (!interactiveDash) {
+        printf("\n==============================================================================\n");
+        if (cfg.pureRandom) {
+            printf("  Rotor-Cuda PRO - Persistent GPU Random Mode (CSPRNG Jumps)\n");
+            printf("==============================================================================\n");
+            printf("  [*] Search Range  : %s -> %s\n", rStartHex.c_str(), rEndHex.c_str());
+            printf("  [*] Random Jump   : Every %llu billion keys (CSPRNG parallel anchors)\n",
+                   (unsigned long long)(rKey > 0 ? rKey : 10ULL));
+        } else {
+            printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
+            printf("==============================================================================\n");
+            printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
+            printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",
+                   prefixLen, suffixLen, suffixLen * 4);
+            printf("  [*] Batch Size    : %d prefix(es)/batch | Filter Level: %d | Edge Skip: %.2f%%\n",
+                   cfg.batchSize, cfg.filterLevel, cfg.edgeSkipPct);
+            printf("  [*] History DB    : %s | Resume File: %s\n", cfg.historyFile.c_str(), cfg.resumeFile.c_str());
+        }
+        if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+            printf("  [*] Addr Prefix   : First %d chars -> independent log file: %s\n",
+                   cfg.addrPrefixLen, cfg.prefixOutFile.c_str());
+        }
         printf("==============================================================================\n");
-        printf("  [*] Search Range  : %s -> %s\n", rStartHex.c_str(), rEndHex.c_str());
-        printf("  [*] Random Jump   : Every %llu billion keys (CSPRNG parallel anchors)\n",
-               (unsigned long long)(rKey > 0 ? rKey : 10ULL));
-    } else {
-        printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
-        printf("==============================================================================\n");
-        printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
-        printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",
-               prefixLen, suffixLen, suffixLen * 4);
-        printf("  [*] Batch Size    : %d prefix(es)/batch | Filter Level: %d | Edge Skip: %.2f%%\n",
-               cfg.batchSize, cfg.filterLevel, cfg.edgeSkipPct);
-        printf("  [*] History DB    : %s | Resume File: %s\n", cfg.historyFile.c_str(), cfg.resumeFile.c_str());
     }
-    if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
-        printf("  [*] Addr Prefix   : First %d chars -> independent log file: %s\n",
-               cfg.addrPrefixLen, cfg.prefixOutFile.c_str());
-    }
-    printf("==============================================================================\n");
 
     // Check existing found files before starting
     for (const auto& fn : FOUND_FILES) {
@@ -595,7 +610,7 @@ int AutoMode::run(int argc, char** argv,
 
     unique_ptr<SmartHistoryManager> history;
     if (!cfg.pureRandom) {
-        history.reset(new SmartHistoryManager(cfg.historyFile, prefixLen, globalMin, globalMax, cfg.edgeSkipPct, cfg.filterLevel));
+        history.reset(new SmartHistoryManager(cfg.historyFile, prefixLen, globalMin, globalMax, cfg.edgeSkipPct, cfg.filterLevel, interactiveDash));
     }
     ResumeManager resume(cfg.resumeFile);
 
@@ -693,6 +708,11 @@ int AutoMode::run(int argc, char** argv,
         hasActiveBatch = false;
     };
 
+    // Suppress stray constructor/prefix startup prints when the unified interactive GPU dashboard is active
+    if (interactiveDash) {
+        gAutoDashboardActive = true;
+    }
+
     // Instantiate Rotor ONCE and keep GPUEngine alive across all batches!
     Rotor* v = nullptr;
     if (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_SX) {
@@ -708,12 +728,25 @@ int AutoMode::run(int argc, char** argv,
     if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
         string fullAddr = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
         if (!v->ConfigureAddressPrefix(fullAddr, cfg.addrPrefixLen, cfg.prefixOutFile)) {
+            gAutoDashboardActive = false;
             printf("  Error: Failed to configure --prefix %d for target address %s\n",
                    cfg.addrPrefixLen, fullAddr.c_str());
             delete v;
             return -1;
         }
     }
+
+    // Format start timestamp cleanly (without trailing newline)
+    time_t nowTs = time(nullptr);
+    string startTsStr;
+    if (const char* ct = ctime(&nowTs)) {
+        startTsStr = ct;
+        while (!startTsStr.empty() && (startTsStr.back() == '\n' || startTsStr.back() == '\r')) {
+            startTsStr.pop_back();
+        }
+    }
+    Int gEndInt;
+    gEndInt.SetBase16(rEndHex.c_str());
 
     AutoModeUIInfo uiInfo;
     if (searchMode == (int)SEARCH_MODE_SA) {
@@ -727,16 +760,35 @@ int AutoMode::run(int argc, char** argv,
     uiInfo.edgeSkipPct = cfg.edgeSkipPct;
     uiInfo.prefixLen = prefixLen;
     uiInfo.suffixLen = suffixLen;
+    uiInfo.batchSize = cfg.batchSize;
     uiInfo.historyFile = cfg.historyFile;
+    uiInfo.resumeFile = cfg.resumeFile;
     uiInfo.addrPrefixStr = v->GetAddrPrefixStr();
+    uiInfo.addrPrefixChars = cfg.addrPrefixLen;
+    uiInfo.addrPrefixRangesCount = v->GetAddrPrefixRangesCount();
     uiInfo.prefixOutFile = cfg.prefixOutFile;
     uiInfo.pureRandom = cfg.pureRandom;
     uiInfo.rKeyBillion = (rKey > 0) ? rKey : 10ULL;
-    uiInfo.randomRangeStartHex = rStartHex;
-    uiInfo.randomRangeEndHex = rEndHex;
+    uiInfo.globalRangeStartHex = rStartHex;
+    uiInfo.globalRangeEndHex = rEndHex;
+    uiInfo.globalBits = gEndInt.GetBitLength();
+    uiInfo.startTimeStr = startTsStr;
+    if (history) {
+        uiInfo.effRangeStartHex = history->get_eff_min_hex();
+        uiInfo.effRangeEndHex = history->get_eff_max_hex();
+        uiInfo.varyingBits = history->get_varying_bits();
+        uiInfo.minPop = history->get_min_pop();
+        uiInfo.maxPop = history->get_max_pop();
+        uiInfo.getHistoryStats = [&](uint64_t& intervalsOut, uint64_t& gapsOut, double& globalPctOut) {
+            intervalsOut = (uint64_t)history->get_interval_count();
+            gapsOut = (uint64_t)history->get_gap_count();
+            globalPctOut = history->get_progress();
+        };
+    }
 
     if (useGpu) {
         v->RunPersistentGPUAuto(gpuId, gridSize, should_exit, uiInfo, getNextBatch, onBatchDone);
+        gAutoDashboardActive = false;
     } else {
         // CPU fallback loop
         string sHex, eHex, pLabel;

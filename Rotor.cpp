@@ -26,6 +26,7 @@ extern bool gAutoDashboardActive;
 #ifndef WIN64
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #else
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
@@ -47,7 +48,10 @@ Rotor::Rotor(const std::string& inputFile, int compMode, int searchMode, int coi
 	this->useGpu = useGpu;
 	this->outputFile = outputFile;
 	this->useSSE = useSSE;
+	this->endOfSearch = false;
+	this->nbCPUThread = 0;
 	this->nbGPUThread = 0;
+	this->nbFoundKey = 0;
 	this->inputFile = inputFile;
 	this->maxFound = maxFound;
 	this->rKey = rKey;
@@ -165,7 +169,10 @@ Rotor::Rotor(const std::vector<unsigned char>& hashORxpoint, int compMode, int s
 	this->useGpu = useGpu;
 	this->outputFile = outputFile;
 	this->useSSE = useSSE;
+	this->endOfSearch = false;
+	this->nbCPUThread = 0;
 	this->nbGPUThread = 0;
+	this->nbFoundKey = 0;
 	this->maxFound = maxFound;
 	this->rKey = rKey;
 	this->next = next;
@@ -202,7 +209,7 @@ Rotor::Rotor(const std::vector<unsigned char>& hashORxpoint, int compMode, int s
 			((uint8_t*)xpoint)[i] = hashORxpoint.at(i);
 		}
 	}
-	printf("\n");
+	if (!gAutoDashboardActive) printf("\n");
 
 	InitGenratorTable();
 }
@@ -222,6 +229,10 @@ void Rotor::InitGenratorTable()
 	}
 	// _2Gn = CPU_GRP_SIZE*G
 	_2Gn = secp->DoubleDirect(Gn[CPU_GRP_SIZE / 2 - 1]);
+
+	if (gAutoDashboardActive) {
+		return;
+	}
 
 	char* ctimeBuff;
 	time_t now = time(NULL);
@@ -442,8 +453,10 @@ bool Rotor::ConfigureAddressPrefix(const std::string& fullAddress, int prefixCha
 		}
 		addrPrefixRanges.push_back(pr);
 		addrPrefixLen = prefixChars;
-		printf("  [*] Addr Prefix   : \"%s\" (%d hex chars, 1 Keccak160 range) -> %s\n",
-			addrPrefixStr.c_str(), prefixChars, prefixOutFile.c_str());
+		if (!gAutoDashboardActive) {
+			printf("  [*] Addr Prefix   : \"%s\" (%d hex chars, 1 Keccak160 range) -> %s\n",
+				addrPrefixStr.c_str(), prefixChars, prefixOutFile.c_str());
+		}
 		return true;
 	}
 
@@ -523,9 +536,11 @@ bool Rotor::ConfigureAddressPrefix(const std::string& fullAddress, int prefixCha
 
 	if (addrPrefixRanges.empty()) return false;
 	addrPrefixLen = prefixChars;
-	printf("  [*] Addr Prefix   : \"%s\" (%d chars, %zu Hash160 range%s) -> %s\n",
-		addrPrefixStr.c_str(), prefixChars, addrPrefixRanges.size(),
-		(addrPrefixRanges.size() > 1) ? "s" : "", prefixOutFile.c_str());
+	if (!gAutoDashboardActive) {
+		printf("  [*] Addr Prefix   : \"%s\" (%d chars, %zu Hash160 range%s) -> %s\n",
+			addrPrefixStr.c_str(), prefixChars, addrPrefixRanges.size(),
+			(addrPrefixRanges.size() > 1) ? "s" : "", prefixOutFile.c_str());
+	}
 	return true;
 }
 
@@ -1663,9 +1678,9 @@ void Rotor::FindKeyGPU(TH_PARAM * ph)
 }
 
 // ----------------------------------------------------------------------------
-// Fixed-In-Place Colored Terminal Dashboard Helpers (Linux + Windows 10/11)
+// Fixed-In-Place Full-Screen Colored Console UI Helpers (Linux + Windows 10/11)
 // ----------------------------------------------------------------------------
-static bool initAutoConsoleUI() {
+bool Rotor::InitConsoleUI() {
 #ifdef WIN64
 	SetConsoleOutputCP(CP_UTF8);
 	HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1683,13 +1698,37 @@ static bool initAutoConsoleUI() {
 #endif
 }
 
+static void getTerminalSize(int& outCols, int& outRows) {
+	outCols = 116;
+	outRows = 28;
+#ifdef WIN64
+	HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+	if (hOut != INVALID_HANDLE_VALUE) {
+		CONSOLE_SCREEN_BUFFER_INFO csbi;
+		if (GetConsoleScreenBufferInfo(hOut, &csbi)) {
+			int c = (int)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+			int r = (int)(csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
+			if (c >= 40) outCols = c;
+			if (r >= 10) outRows = r;
+		}
+	}
+#else
+	struct winsize ws;
+	memset(&ws, 0, sizeof(ws));
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
+		if (ws.ws_col >= 40) outCols = (int)ws.ws_col;
+		if (ws.ws_row >= 10) outRows = (int)ws.ws_row;
+	}
+#endif
+}
+
 static int dashVisibleWidth(const std::string& s) {
 	int w = 0;
 	bool inEsc = false;
 	for (size_t i = 0; i < s.size(); ++i) {
 		unsigned char c = (unsigned char)s[i];
 		if (inEsc) {
-			if (c == 'm' || c == 'K' || c == 'A' || c == 'H' || c == 'h' || c == 'l') inEsc = false;
+			if (c == 'm' || c == 'K' || c == 'A' || c == 'H' || c == 'J' || c == 'h' || c == 'l') inEsc = false;
 			continue;
 		}
 		if (c == 0x1B && i + 1 < s.size() && s[i + 1] == '[') {
@@ -1701,6 +1740,42 @@ static int dashVisibleWidth(const std::string& s) {
 		if ((c & 0xC0) != 0x80) w++;
 	}
 	return w;
+}
+
+static std::string dashClampAnsi(const std::string& s, int maxVisible, int& outVis) {
+	std::string out;
+	out.reserve(s.size() + 8);
+	int vis = 0;
+	bool inEsc = false;
+	bool truncated = false;
+	for (size_t i = 0; i < s.size(); ++i) {
+		unsigned char c = (unsigned char)s[i];
+		if (inEsc) {
+			out.push_back((char)c);
+			if (c == 'm' || c == 'K' || c == 'A' || c == 'H' || c == 'J' || c == 'h' || c == 'l') inEsc = false;
+			continue;
+		}
+		if (c == 0x1B && i + 1 < s.size() && s[i + 1] == '[') {
+			inEsc = true;
+			out.push_back((char)c);
+			out.push_back(s[++i]);
+			continue;
+		}
+		if ((c & 0xC0) != 0x80) {
+			if (vis >= maxVisible) {
+				truncated = true;
+				break;
+			}
+			vis++;
+			out.push_back((char)c);
+			while (i + 1 < s.size() && (((unsigned char)s[i + 1]) & 0xC0) == 0x80) {
+				out.push_back(s[++i]);
+			}
+		}
+	}
+	if (truncated) out += "\033[0m";
+	outVis = vis;
+	return out;
 }
 
 static std::string dashTrunc(const std::string& s, size_t maxLen) {
@@ -1761,26 +1836,48 @@ static std::string dashShortGpuName(const std::string& devName) {
 	return s;
 }
 
-static std::string dashBoxLine(const std::string& styledInner, int innerWidth) {
-	int vis = dashVisibleWidth(styledInner);
+static std::string dashBoxLine(const std::string& margin, const std::string& styledInner, int innerWidth) {
+	int vis = 0;
+	std::string clamped = dashClampAnsi(styledInner, innerWidth, vis);
 	int pad = (vis < innerWidth) ? (innerWidth - vis) : 0;
 	std::string out;
-	out.reserve(styledInner.size() + pad + 40);
-	out += "\033[96m\xE2\x95\x91\033[0m"; // ║
-	out += styledInner;
+	out.reserve(margin.size() + clamped.size() + pad + 44);
+	out += margin;
+	out += "\033[1;96m\xE2\x95\x91\033[0m"; // ║
+	out += clamped;
 	if (pad > 0) out.append((size_t)pad, ' ');
-	out += "\033[96m\xE2\x95\x91\033[0m\033[K\n"; // ║ + clear EOL
+	out += "\033[1;96m\xE2\x95\x91\033[0m\033[K\n"; // ║ + clear EOL
 	return out;
 }
 
-static std::string dashRuleLine(const char* left, const char* fill, const char* right, int innerWidth) {
+static std::string dashRuleLine(const std::string& margin, const char* left, const char* fill, const char* right, int innerWidth) {
 	std::string out;
-	out.reserve(innerWidth * 3 + 32);
-	out += "\033[96m";
+	out.reserve(margin.size() + innerWidth * 3 + 36);
+	out += margin;
+	out += "\033[1;96m";
 	out += left;
 	for (int i = 0; i < innerWidth; ++i) out += fill;
 	out += right;
 	out += "\033[0m\033[K\n";
+	return out;
+}
+
+static std::string dashFooterLine(const std::string& margin, const std::string& hint, int innerWidth) {
+	int hintVis = (int)hint.size();
+	if (hintVis + 4 > innerWidth) {
+		return dashRuleLine(margin, "\xE2\x95\x9A", "\xE2\x95\x90", "\xE2\x95\x9D", innerWidth);
+	}
+	int rem = innerWidth - hintVis;
+	int leftEq = rem / 2;
+	int rightEq = rem - leftEq;
+	std::string out;
+	out.reserve(margin.size() + innerWidth * 3 + 64);
+	out += margin;
+	out += "\033[1;96m\xE2\x95\x9A"; // ╚
+	for (int i = 0; i < leftEq; ++i) out += "\xE2\x95\x90";
+	out += "\033[0m\033[90m" + hint + "\033[1;96m";
+	for (int i = 0; i < rightEq; ++i) out += "\xE2\x95\x90";
+	out += "\xE2\x95\x9D\033[0m\033[K\n"; // ╝
 	return out;
 }
 
@@ -1833,7 +1930,8 @@ bool Rotor::RunPersistentGPUAuto(
 	int nbGPU = (int)gpuId.size();
 	if (nbGPU <= 0) return false;
 
-	bool useAnsiDash = initAutoConsoleUI();
+	nbFoundKey = 0;
+	bool useAnsiDash = Rotor::InitConsoleUI();
 
 	struct PersistentCtx {
 		GPUEngine* g = nullptr;
@@ -1845,6 +1943,7 @@ bool Rotor::RunPersistentGPUAuto(
 	};
 
 	std::vector<PersistentCtx> ctxs(nbGPU);
+	uint64_t totalThreads = 0;
 	for (int gi = 0; gi < nbGPU; gi++) {
 		int gx = gridSize[2 * gi];
 		int gy = gridSize[2 * gi + 1];
@@ -1865,6 +1964,7 @@ bool Rotor::RunPersistentGPUAuto(
 				xpoint, true);
 			break;
 		default:
+			gAutoDashboardActive = false;
 			printf("  Invalid search mode!\n");
 			return false;
 		}
@@ -1874,33 +1974,50 @@ bool Rotor::RunPersistentGPUAuto(
 		ctxs[gi].p = new Point[ctxs[gi].nbThread];
 		ctxs[gi].keys = new Int[ctxs[gi].nbThread];
 		ctxs[gi].gpuId = gpuId[gi];
-		printf("  [PERSISTENT GPU] %s (Grp=%d, Step=%llu)\n",
-			g->deviceName.c_str(), g->GetGroupSize(), (unsigned long long)ctxs[gi].stepSize);
+		totalThreads += (uint64_t)ctxs[gi].nbThread;
+		if (!useAnsiDash) {
+			printf("  [PERSISTENT GPU] %s (Grp=%d, Step=%llu)\n",
+				g->deviceName.c_str(), g->GetGroupSize(), (unsigned long long)ctxs[gi].stepSize);
+		}
 	}
+	if (totalThreads == 0) totalThreads = 1;
 
-	// Build concise GPU summary label for the fixed dashboard
-	std::string gpuSummary;
+	// Build full (wide) and concise (compact 80-col) GPU hardware summaries for the unified console UI
+	std::string gpuSummaryWide;
+	std::string gpuSummaryCompact;
 	if (nbGPU == 1) {
+		std::string fullDev = ctxs[0].g->deviceName;
+		size_t ngPos = fullDev.find("NVIDIA GeForce ");
+		if (ngPos != std::string::npos) fullDev.erase(ngPos, 15);
+		char wbuf[256];
+		snprintf(wbuf, sizeof(wbuf), "%s  |  Grp=%d Step=%llu  |  Persistent",
+			fullDev.c_str(), ctxs[0].g->GetGroupSize(), (unsigned long long)ctxs[0].stepSize);
+		gpuSummaryWide = wbuf;
+
 		std::string nm = dashShortGpuName(ctxs[0].g->deviceName);
 		size_t gp = ctxs[0].g->deviceName.find("Grid(");
 		std::string gridStr = (gp != std::string::npos) ? (" " + ctxs[0].g->deviceName.substr(gp)) : "";
-		gpuSummary = "1x " + dashTrunc(nm + gridStr, 36) + "  |  Mode: Persistent";
+		gpuSummaryCompact = "1x " + nm + gridStr + " | Persistent";
 	} else {
 		std::string names;
 		for (int gi = 0; gi < nbGPU; ++gi) {
 			if (gi > 0) names += " + ";
 			names += dashShortGpuName(ctxs[gi].g->deviceName);
 		}
-		if (names.size() > 30) {
-			char nbuf[32];
-			snprintf(nbuf, sizeof(nbuf), "%dx CUDA GPUs", nbGPU);
-			names = nbuf;
-		} else {
+		char wbuf[256];
+		snprintf(wbuf, sizeof(wbuf), "%dx GPUs: %s  |  Threads: %s  |  Balance: Dynamic",
+			nbGPU, names.c_str(), formatThousands(totalThreads).c_str());
+		gpuSummaryWide = wbuf;
+
+		if (names.size() > 28) {
 			char nbuf[64];
-			snprintf(nbuf, sizeof(nbuf), "%dx %s", nbGPU, names.c_str());
-			names = nbuf;
+			snprintf(nbuf, sizeof(nbuf), "%dx CUDA GPUs | Balance: Dynamic", nbGPU);
+			gpuSummaryCompact = nbuf;
+		} else {
+			char nbuf[96];
+			snprintf(nbuf, sizeof(nbuf), "%dx %s | Dynamic", nbGPU, names.c_str());
+			gpuSummaryCompact = nbuf;
 		}
-		gpuSummary = names + "  |  Balance: Dynamic";
 	}
 
 	const char* filterDesc = (uiInfo.filterLevel <= 0) ? "Level 0 (Off)" :
@@ -1916,19 +2033,20 @@ bool Rotor::RunPersistentGPUAuto(
 
 	uint64_t totalSessionKeys = 0;
 	uint64_t batchesCompleted = 0;
+	uint64_t sessionRateTicks = 0;
 	double sessionStart = Timer::get_tick();
+	bool sessionTimerPrimed = false;
 	bool anyFound = false;
 
-	// Fixed-in-place dashboard state (persists across ALL batches — zero scrolling!)
-	const int DASH_INNER_W = 76;
-	const int DASH_LINES = 15;
+	// Unified full-screen fixed console dashboard state (zero scrolling, zero stray text above box!)
 	bool dashDrawn = false;
 	bool dashFrozen = false;
 	std::string lastBatchSummary = "Waiting for first batch to complete...";
+	std::string lastPrefixSummary = "Waiting for prefix match...   (Output: " + uiInfo.prefixOutFile + ")";
 
 	std::mutex uiMtx;
 	if (useAnsiDash) {
-		printf("\n\033[?25l"); // Blank separator line + hide cursor
+		printf("\033[2J\033[H\033[?25l"); // Clear screen cleanly once + cursor home + hide cursor
 		fflush(stdout);
 		gAutoDashboardActive = true;
 	}
@@ -1944,108 +2062,202 @@ bool Rotor::RunPersistentGPUAuto(
 	                                 double batchPct,
 	                                 uint64_t curBatchKeys,
 	                                 double totalBatchKeysD,
-	                                 double nowTick) {
+	                                 double nowTick,
+	                                 int foundOverride = -1,
+	                                 bool batchKeysInTotal = false) {
 		if (!useAnsiDash || dashFrozen) return;
 
+		int termCols = 116, termRows = 28;
+		getTerminalSize(termCols, termRows);
+		int boxW = std::max(78, std::min(120, (termCols >= 84) ? (termCols - 4) : (termCols - 2)));
+		int innerW = boxW - 2;
+		std::string margin = (termCols >= boxW + 4) ? "  " : "";
+		int valW = std::max(40, innerW - 20); // "  X Label       : " = 18 cols + 2 cols right breathing room
+		bool wide = (innerW >= 92);
+
+		int dispFound = (foundOverride >= 0) ? foundOverride : nbFoundKey;
+
 		std::string frame;
-		frame.reserve(2400);
-		if (dashDrawn) {
-			char upBuf[24];
-			snprintf(upBuf, sizeof(upBuf), "\033[%dA\r", DASH_LINES);
-			frame += upBuf;
+		frame.reserve(4096);
+		frame += "\033[H"; // Always redraw cleanly from top-left (zero lines above the frame!)
+		if (termRows >= 23) {
+			frame += "\033[K\n";
 		}
 
-		// Line 1: Top border
-		frame += dashRuleLine("\xE2\x95\x94", "\xE2\x95\x90", "\xE2\x95\x97", DASH_INNER_W); // ╔═╗
+		// Top border
+		frame += dashRuleLine(margin, "\xE2\x95\x94", "\xE2\x95\x90", "\xE2\x95\x97", innerW); // ╔═╗
 
-		// Line 2: Header + Live Status Badge
+		// Spacious 3-line bold Title Banner
+		frame += dashBoxLine(margin, "", innerW);
 		{
-			const char* modeTitle = uiInfo.pureRandom ? "PERSISTENT RANDOM MODE" : "PERSISTENT AUTO-MODE";
-			std::string left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[36m")
-				+ modeTitle + "\033[0m";
-			std::string right = statusColor + statusBadge + "\033[0m  ";
-			int gap = DASH_INNER_W - dashVisibleWidth(left) - dashVisibleWidth(right);
+			std::string left;
+			if (wide) {
+				const char* modeTitle = uiInfo.pureRandom
+					? "PERSISTENT GPU RANDOM ENGINE"
+					: "PERSISTENT GPU AUTO-MODE ENGINE";
+				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0\033[0m   \033[90m|\033[0m   \033[1;96m")
+					+ modeTitle + "\033[0m";
+			} else {
+				const char* modeTitle = uiInfo.pureRandom ? "PERSISTENT RANDOM MODE" : "PERSISTENT AUTO-MODE";
+				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[1;96m")
+					+ modeTitle + "\033[0m";
+			}
+			std::string right = "\033[90m[\033[0m " + statusColor + statusBadge + "\033[0m \033[90m]\033[0m  ";
+			int gap = innerW - dashVisibleWidth(left) - dashVisibleWidth(right);
 			if (gap < 1) gap = 1;
-			std::string row = left + std::string((size_t)gap, ' ') + right;
-			frame += dashBoxLine(row, DASH_INNER_W);
+			frame += dashBoxLine(margin, left + std::string((size_t)gap, ' ') + right, innerW);
 		}
+		frame += dashBoxLine(margin, "", innerW);
 
-		// Line 3: Divider
-		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W); // ╠═╣
+		// Divider
+		frame += dashRuleLine(margin, "\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", innerW); // ╠═╣
 
-		// Line 4: Target (+ active Address Prefix tag if --prefix N enabled)
+		// Row: Target (+ active Address Prefix details if --prefix N enabled)
 		{
 			std::string tgtDisp = uiInfo.targetLabel;
 			if (!uiInfo.addrPrefixStr.empty()) {
-				std::string pfxTag = " [Pfx:" + uiInfo.addrPrefixStr + "]";
-				size_t maxT = (58 > pfxTag.size()) ? (58 - pfxTag.size()) : 20;
-				std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
-					+ dashTrunc(tgtDisp, maxT) + "\033[0m\033[36m" + dashTrunc(pfxTag, 24) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+				char ptag[128];
+				if (wide) {
+					snprintf(ptag, sizeof(ptag), "   [Prefix: %s | %d chars | %d range%s -> %s]",
+						uiInfo.addrPrefixStr.c_str(), uiInfo.addrPrefixChars,
+						uiInfo.addrPrefixRangesCount, (uiInfo.addrPrefixRangesCount == 1) ? "" : "s",
+						uiInfo.prefixOutFile.c_str());
+				} else {
+					snprintf(ptag, sizeof(ptag), " [Pfx:%s->%s]",
+						uiInfo.addrPrefixStr.c_str(), uiInfo.prefixOutFile.c_str());
+				}
+				std::string tagStr(ptag);
+				size_t maxT = ((int)tagStr.size() + 24 <= valW) ? (size_t)(valW - (int)tagStr.size()) : (size_t)std::max(18, valW / 2);
+				std::string tShown = dashTrunc(tgtDisp, maxT);
+				size_t remTag = (valW > (int)tShown.size()) ? (size_t)(valW - (int)tShown.size()) : 0;
+				std::string row = "  \033[1;96m\xE2\x97\x8E\033[0m \033[1;37mTarget      :\033[0m \033[1;93m"
+					+ tShown + "\033[0m\033[96m" + dashTrunc(tagStr, remTag) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			} else {
-				std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
-					+ dashTrunc(tgtDisp, 58) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+				std::string row = "  \033[1;96m\xE2\x97\x8E\033[0m \033[1;37mTarget      :\033[0m \033[1;93m"
+					+ dashTrunc(tgtDisp, (size_t)valW) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			}
 		}
 
-		// Line 5: GPUs
+		// Row: Hardware (Full GPU Specs merged inside the frame)
 		{
-			std::string row = "  \033[96m\xE2\x89\xA1\033[0m \033[37mGPUs      :\033[0m \033[97m"
-				+ dashTrunc(gpuSummary, 58) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			const std::string& hw = wide ? gpuSummaryWide : gpuSummaryCompact;
+			std::string row = "  \033[1;96m\xE2\x89\xA1\033[0m \033[1;37mHardware    :\033[0m \033[97m"
+				+ dashTrunc(hw, (size_t)valW) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 6: Filter & Edge-Skip (or Random Jump Info in --random mode)
+		// Row: Keyspace (Global Range + Bit Length + Prefix/Suffix + Batch Size)
 		{
-			char buf[160];
+			char kbuf[256];
+			if (uiInfo.pureRandom) {
+				if (wide) {
+					snprintf(kbuf, sizeof(kbuf), "%s -> %s (%d-bit)  |  Jump: %lluB keys/round",
+						uiInfo.globalRangeStartHex.c_str(), uiInfo.globalRangeEndHex.c_str(),
+						uiInfo.globalBits, (unsigned long long)uiInfo.rKeyBillion);
+				} else {
+					snprintf(kbuf, sizeof(kbuf), "%s..%s (%db) | Jump: %lluB",
+						dashTrunc(uiInfo.globalRangeStartHex, 14).c_str(),
+						dashTrunc(uiInfo.globalRangeEndHex, 14).c_str(),
+						uiInfo.globalBits, (unsigned long long)uiInfo.rKeyBillion);
+				}
+			} else {
+				if (wide) {
+					snprintf(kbuf, sizeof(kbuf), "%s -> %s (%d-bit)  |  %d+%d hex (2^%d/pfx)  |  Batch: %d",
+						uiInfo.globalRangeStartHex.c_str(), uiInfo.globalRangeEndHex.c_str(),
+						uiInfo.globalBits, uiInfo.prefixLen, uiInfo.suffixLen,
+						uiInfo.suffixLen * 4, uiInfo.batchSize);
+				} else {
+					snprintf(kbuf, sizeof(kbuf), "%s -> %s (%db | %d+%d)",
+						uiInfo.globalRangeStartHex.c_str(), uiInfo.globalRangeEndHex.c_str(),
+						uiInfo.globalBits, uiInfo.prefixLen, uiInfo.suffixLen);
+				}
+			}
+			std::string row = "  \033[1;96m\xE2\x97\x86\033[0m \033[1;37mKeyspace    :\033[0m \033[36m"
+				+ dashTrunc(std::string(kbuf), (size_t)valW) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
+		}
+
+		// Row: SmartFilter (or RandomMode)
+		{
+			char fbuf[256];
 			if (uiInfo.pureRandom) {
 				if (!uiInfo.addrPrefixStr.empty()) {
-					snprintf(buf, sizeof(buf), "CSPRNG Jump: %lluB keys  |  Prefix Log: %s",
-						(unsigned long long)uiInfo.rKeyBillion, uiInfo.prefixOutFile.c_str());
+					snprintf(fbuf, sizeof(fbuf), "Pure CSPRNG Random Jumps (64 anchors/GPU)  |  Prefix Log: %s",
+						uiInfo.prefixOutFile.c_str());
 				} else {
-					snprintf(buf, sizeof(buf), "CSPRNG Jump: %lluB keys/round (64 anchors/GPU)",
-						(unsigned long long)uiInfo.rKeyBillion);
+					snprintf(fbuf, sizeof(fbuf), "Pure CSPRNG Random Jumps (64 parallel anchors/GPU)  |  No History DB");
 				}
-				std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mRandom    :\033[0m \033[36m"
-					+ dashTrunc(std::string(buf), 58) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+				std::string row = "  \033[1;96m\xE2\x9C\xA6\033[0m \033[1;37mRandomMode  :\033[0m \033[36m"
+					+ dashTrunc(std::string(fbuf), (size_t)valW) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			} else {
-				snprintf(buf, sizeof(buf), "%s  |  Edge-Skip: %.2f%%  |  Skipped: %llu",
-					filterDesc, uiInfo.edgeSkipPct, (unsigned long long)skippedWeak);
-				std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mFilter    :\033[0m \033[36m"
-					+ dashTrunc(std::string(buf), 58) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+				if (wide && !uiInfo.effRangeStartHex.empty()) {
+					snprintf(fbuf, sizeof(fbuf), "%s  |  Edge: %.2f%%  |  Eff: %s..%s (%db, Ham[%d..%d])  |  Skip: %llu",
+						filterDesc, uiInfo.edgeSkipPct,
+						uiInfo.effRangeStartHex.c_str(), uiInfo.effRangeEndHex.c_str(),
+						uiInfo.varyingBits, uiInfo.minPop, uiInfo.maxPop,
+						(unsigned long long)skippedWeak);
+				} else {
+					snprintf(fbuf, sizeof(fbuf), "%s | Edge: %.2f%% | Ham[%d..%d] | Skip: %llu",
+						filterDesc, uiInfo.edgeSkipPct, uiInfo.minPop, uiInfo.maxPop,
+						(unsigned long long)skippedWeak);
+				}
+				std::string row = "  \033[1;96m\xE2\x9C\xA6\033[0m \033[1;37mSmartFilter :\033[0m \033[36m"
+					+ dashTrunc(std::string(fbuf), (size_t)valW) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			}
 		}
 
-		// Line 7: Divider
-		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W);
+		// Row: History DB (Smart Auto Mode — live merged intervals, active gaps, resume file)
+		double liveGlobalPct = globalPct;
+		if (!uiInfo.pureRandom) {
+			uint64_t hIntervals = 0, hGaps = 0;
+			if (uiInfo.getHistoryStats) uiInfo.getHistoryStats(hIntervals, hGaps, liveGlobalPct);
+			char hbuf[256];
+			if (wide) {
+				snprintf(hbuf, sizeof(hbuf), "%s (%s merged | %s active gaps)  |  Resume: %s",
+					uiInfo.historyFile.c_str(), formatThousands(hIntervals).c_str(),
+					formatThousands(hGaps).c_str(), uiInfo.resumeFile.c_str());
+			} else {
+				snprintf(hbuf, sizeof(hbuf), "%s (%s merged | %s gaps)",
+					uiInfo.historyFile.c_str(), formatThousands(hIntervals).c_str(),
+					formatThousands(hGaps).c_str());
+			}
+			std::string row = "  \033[1;96m\xE2\x96\xA0\033[0m \033[1;37mHistory DB  :\033[0m \033[37m"
+				+ dashTrunc(std::string(hbuf), (size_t)valW) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
+		}
 
-		// Line 8: Current Scanning Range
+		// Divider
+		frame += dashRuleLine(margin, "\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", innerW); // ╠═╣
+
+		// Row: Current Scanning Range
 		{
-			char pbuf[40];
+			char pbuf[48];
 			if (uiInfo.pureRandom) {
 				snprintf(pbuf, sizeof(pbuf), "(Round #%llu)", (unsigned long long)(batchesCompleted + 1));
 			} else {
 				snprintf(pbuf, sizeof(pbuf), "(%d prefix%s)", prefixCount, (prefixCount > 1) ? "es" : "");
 			}
 			std::string rng = startHex + " -> " + endHex;
-			std::string row = "  \033[93m\xE2\x96\xB8\033[0m \033[37mScanning  :\033[0m \033[93m"
-				+ dashTrunc(rng, 44) + "\033[0m  \033[90m" + std::string(pbuf) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			size_t maxR = (valW > (int)strlen(pbuf) + 4) ? (size_t)(valW - (int)strlen(pbuf) - 3) : 34;
+			std::string row = "  \033[1;93m\xE2\x96\xB8\033[0m \033[1;37mScanning    :\033[0m \033[1;93m"
+				+ dashTrunc(rng, maxR) + "\033[0m   \033[90m" + std::string(pbuf) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 9: Progress Bar + % + ETA
+		// Row: Wide Adaptive Progress Bar + Bold % + ETA
 		{
-			const int BAR_W = 34;
+			int barW = std::max(24, std::min(62, valW - 24));
 			double clamped = std::max(0.0, std::min(100.0, batchPct));
-			int filled = (int)std::round((clamped / 100.0) * (double)BAR_W);
-			if (filled > BAR_W) filled = BAR_W;
-			std::string bar = "\033[90m[\033[0m\033[92m";
+			int filled = (int)std::round((clamped / 100.0) * (double)barW);
+			if (filled > barW) filled = barW;
+			std::string bar = "\033[90m[\033[0m\033[1;92m";
 			for (int i = 0; i < filled; ++i) bar += "\xE2\x96\x88"; // █
-			bar += "\033[90m";
-			for (int i = filled; i < BAR_W; ++i) bar += "\xE2\x96\x91"; // ░
+			bar += "\033[0m\033[90m";
+			for (int i = filled; i < barW; ++i) bar += "\xE2\x96\x91"; // ░
 			bar += "]\033[0m";
 
 			std::string etaStr = "--:--";
@@ -2061,95 +2273,113 @@ bool Rotor::RunPersistentGPUAuto(
 				}
 			}
 			char pbuf[64];
-			snprintf(pbuf, sizeof(pbuf), " %5.1f%%  ", clamped);
-			std::string row = "  \033[92m\xE2\x96\xB8\033[0m \033[37mProgress  :\033[0m " + bar
-				+ "\033[1;97m" + std::string(pbuf) + "\033[0m\033[36mETA " + etaStr + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			snprintf(pbuf, sizeof(pbuf), "  %5.1f%%   ", clamped);
+			std::string row = "  \033[1;92m\xE2\x96\xB8\033[0m \033[1;37mProgress    :\033[0m " + bar
+				+ "\033[1;97m" + std::string(pbuf) + "\033[0m\033[1;36mETA " + etaStr + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 10: Total Speed (EMA smoothed) + Session Avg + Batch Keys
+		// Row: Total Speed ONLY (Bold EMA Smoothed) + Session Avg + Batch Keys
+		uint64_t cumSessionKeys = batchKeysInTotal ? totalSessionKeys : (totalSessionKeys + curBatchKeys);
 		{
 			double elapsed = std::max(0.001, nowTick - sessionStart);
-			double avgRate = (double)(totalSessionKeys + curBatchKeys) / elapsed;
-			std::string row = "  \033[92m\xE2\x96\xB2\033[0m \033[37mSpeed     :\033[0m \033[1;92m"
-				+ dashFormatRate(liveRate) + "\033[0m \033[90m(\033[36mAvg " + dashFormatRate(avgRate)
-				+ "\033[90m) |\033[0m \033[37mKeys: \033[97m" + formatThousands(curBatchKeys) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			double avgRate = sessionTimerPrimed ? ((double)cumSessionKeys / elapsed) : liveRate;
+			std::string row;
+			if (wide) {
+				row = "  \033[1;92m\xE2\x96\xB2\033[0m \033[1;37mTotal Speed :\033[0m \033[1;92m"
+					+ dashFormatRate(liveRate) + "\033[0m   \033[90m(\033[36mSession Avg: " + dashFormatRate(avgRate)
+					+ "\033[90m)   |\033[0m   \033[37mBatch Keys: \033[1;97m" + formatThousands(curBatchKeys) + "\033[0m";
+			} else {
+				row = "  \033[1;92m\xE2\x96\xB2\033[0m \033[1;37mTotal Speed :\033[0m \033[1;92m"
+					+ dashFormatRate(liveRate) + "\033[0m \033[90m(\033[36mAvg " + dashFormatRate(avgRate)
+					+ "\033[90m) |\033[0m \033[37mKeys: \033[97m" + formatThousands(curBatchKeys) + "\033[0m";
+			}
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 11: Divider
-		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W);
+		// Divider
+		frame += dashRuleLine(margin, "\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", innerW); // ╠═╣
 
-		// Line 12: Global Coverage (or Random Rounds) + Prefix Hits + Found
+		// Row: Global Coverage (or Random Rounds) + Batches + Prefixes + Found
 		{
 			uint64_t pfxHits = nbPrefixFound.load(std::memory_order_relaxed);
 			char bbuf[64];
 			snprintf(bbuf, sizeof(bbuf), "%llu", (unsigned long long)batchesCompleted);
 			char fbuf[32];
-			snprintf(fbuf, sizeof(fbuf), "%d", nbFoundKey);
-			std::string fCol = (nbFoundKey > 0) ? "\033[1;92m" : "\033[97m";
+			snprintf(fbuf, sizeof(fbuf), "%d", dispFound);
+			std::string fCol = (dispFound > 0) ? "\033[1;92m" : "\033[1;97m";
+			std::string sep = wide ? "   \033[90m|\033[0m   " : "  \033[90m|\033[0m  ";
 			std::string pfxPart;
 			if (!uiInfo.addrPrefixStr.empty()) {
 				char pfb[48];
 				snprintf(pfb, sizeof(pfb), "%llu", (unsigned long long)pfxHits);
-				std::string pCol = (pfxHits > 0) ? "\033[1;93m" : "\033[97m";
-				pfxPart = "  \033[90m|\033[0m  \033[37mPfx: " + pCol + std::string(pfb) + "\033[0m";
+				std::string pCol = (pfxHits > 0) ? "\033[1;93m" : "\033[1;97m";
+				pfxPart = sep + (wide ? "\033[37mPrefixes: " : "\033[37mPfx: ") + pCol + std::string(pfb) + "\033[0m";
 			}
 			if (uiInfo.pureRandom) {
-				std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mRounds    :\033[0m \033[1;95m"
+				std::string row = "  \033[1;95m\xE2\x97\x86\033[0m \033[1;37mRounds      :\033[0m \033[1;95m"
 					+ std::string(bbuf) + " jumps\033[0m" + pfxPart
-					+ "  \033[90m|\033[0m  \033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+					+ sep + "\033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			} else {
 				char gbuf[128];
-				if (!uiInfo.addrPrefixStr.empty()) {
-					snprintf(gbuf, sizeof(gbuf), "%.6f%%", globalPct);
+				if (wide || uiInfo.addrPrefixStr.empty()) {
+					snprintf(gbuf, sizeof(gbuf), "%.6f%% covered", liveGlobalPct);
 				} else {
-					snprintf(gbuf, sizeof(gbuf), "%.6f%% covered", globalPct);
+					snprintf(gbuf, sizeof(gbuf), "%.6f%%", liveGlobalPct);
 				}
-				std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mGlobal    :\033[0m \033[1;95m"
-					+ std::string(gbuf) + "\033[0m  \033[90m|\033[0m  \033[37mBatches: \033[1;97m"
+				std::string row = "  \033[1;95m\xE2\x97\x86\033[0m \033[1;37mGlobal      :\033[0m \033[1;95m"
+					+ std::string(gbuf) + "\033[0m" + sep + "\033[37mBatches: \033[1;97m"
 					+ std::string(bbuf) + "\033[0m" + pfxPart
-					+ "  \033[90m|\033[0m  \033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
-				frame += dashBoxLine(row, DASH_INNER_W);
+					+ sep + "\033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
+				frame += dashBoxLine(margin, row, innerW);
 			}
 		}
 
-		// Line 13: Session Uptime + Cumulative Keys
+		// Row: Session Uptime + Cumulative Keys + Start Time (merged cleanly in wide mode)
 		{
-			double elapsed = std::max(0.0, nowTick - sessionStart);
-			std::string row = "  \033[36m\xE2\x97\xB7\033[0m \033[37mSession   :\033[0m \033[96m"
-				+ dashFormatDuration(elapsed) + "\033[0m  \033[90m|\033[0m  \033[37mTotal Keys: \033[97m"
-				+ formatThousands(totalSessionKeys + curBatchKeys) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			double elapsed = sessionTimerPrimed ? std::max(0.0, nowTick - sessionStart) : 0.0;
+			std::string sep = wide ? "   \033[90m|\033[0m   " : "  \033[90m|\033[0m  ";
+			std::string row = "  \033[1;36m\xE2\x97\xB7\033[0m \033[1;37mSession     :\033[0m \033[1;96m"
+				+ dashFormatDuration(elapsed) + "\033[0m" + sep + "\033[37mTotal Keys: \033[1;97m"
+				+ formatThousands(cumSessionKeys) + "\033[0m";
+			if (wide && !uiInfo.startTimeStr.empty()) {
+				row += sep + "\033[37mStarted: \033[90m" + uiInfo.startTimeStr + "\033[0m";
+			}
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 14: Last Completed Batch Summary (updates in-place — never scrolls!)
+		// Row: Last Batch (PERMANENT — NEVER overwritten by Prefix hits!)
 		{
-			std::string row = "  \033[32m\xE2\x9C\x93\033[0m \033[37mLast Done :\033[0m \033[32m"
-				+ dashTrunc(lastBatchSummary, 58) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			std::string row = "  \033[1;32m\xE2\x9C\x93\033[0m \033[1;37mLast Batch  :\033[0m \033[1;32m"
+				+ dashTrunc(lastBatchSummary, (size_t)valW) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
 		}
 
-		// Line 15: Bottom border
-		frame += dashRuleLine("\xE2\x95\x9A", "\xE2\x95\x90", "\xE2\x95\x9D", DASH_INNER_W); // ╚═╝
+		// Row: Last Prefix (PERMANENT when --prefix N is enabled — shown alongside Last Batch!)
+		if (!uiInfo.addrPrefixStr.empty()) {
+			uint64_t pfxHits = nbPrefixFound.load(std::memory_order_relaxed);
+			const char* pColor = (pfxHits > 0) ? "\033[1;93m" : "\033[90m";
+			std::string row = "  \033[1;93m\xE2\x98\x85\033[0m \033[1;37mLast Prefix :\033[0m " + std::string(pColor)
+				+ dashTrunc(lastPrefixSummary, (size_t)valW) + "\033[0m";
+			frame += dashBoxLine(margin, row, innerW);
+		}
+
+		// Bottom border with embedded centered control hint + clear to bottom of screen
+		frame += dashFooterLine(margin, " [ Ctrl+C: Safe Stop & Save ] ", innerW);
+		frame += "\033[J";
 
 		fwrite(frame.data(), 1, frame.size(), stdout);
 		fflush(stdout);
 		dashDrawn = true;
 	};
 
-	uint64_t totalThreads = 0;
-	for (int gi = 0; gi < nbGPU; gi++) {
-		totalThreads += (uint64_t)ctxs[gi].nbThread;
-	}
-	if (totalThreads == 0) totalThreads = 1;
-
 	double emaRate = 0.0;
 	std::string curStartHex, curEndHex;
 	int curPrefixCount = 1;
 	uint64_t curSkippedWeak = 0;
 	double curGlobalPct = 0.0;
+	uint64_t lastBatchDoneKeys = 0;
 
 	while (!should_exit && !anyFound) {
 		std::string startHex, endHex, prefixLabel;
@@ -2264,6 +2494,7 @@ bool Rotor::RunPersistentGPUAuto(
 		std::atomic<uint64_t> batchKeysDone{0};
 		std::atomic<bool> batchFound{false};
 		std::atomic<bool> batchError{false};
+		std::atomic<bool> timerPrimed{false};
 		std::atomic<uint64_t> thermalEpoch{0};
 		double batchStartTime = Timer::get_tick();
 		double lastPrint = batchStartTime;
@@ -2444,6 +2675,18 @@ bool Rotor::RunPersistentGPUAuto(
 					return;
 				}
 
+				// Prime live speed timer AFTER CPU EC init + ResetKeys completes (eliminates startup speed dip!)
+				if (!timerPrimed.exchange(true, std::memory_order_acq_rel)) {
+					std::lock_guard<std::mutex> lk(uiMtx);
+					double tNow = Timer::get_tick();
+					lastPrint = tNow;
+					lastPrintedKeys = batchKeysDone.load(std::memory_order_relaxed);
+					if (!sessionTimerPrimed) {
+						sessionStart = tNow;
+						sessionTimerPrimed = true;
+					}
+				}
+
 				uint64_t stepOffset = 0;
 
 				while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)) {
@@ -2474,16 +2717,16 @@ bool Rotor::RunPersistentGPUAuto(
 									: checkPrefixOnlyETH(matchKey, it.incr, &hitAddr);
 								if (pfxMatched) {
 									std::lock_guard<std::mutex> lk(uiMtx);
-									char pmb[128];
-									snprintf(pmb, sizeof(pmb), "Prefix #%llu -> %s (%s)",
+									char pmb[160];
+									snprintf(pmb, sizeof(pmb), "#%llu   %s   ->   %s",
 										(unsigned long long)nbPrefixFound.load(std::memory_order_relaxed),
-										prefixOutFile.c_str(), hitAddr.c_str());
-									lastBatchSummary = pmb;
+										hitAddr.c_str(), prefixOutFile.c_str());
+									lastPrefixSummary = pmb;
 								}
-								continue; // Keep hunting full target address without stopping or freezing dashboard!
+								continue; // Keep hunting full target address without stopping or overwriting Last Batch!
 							}
 
-							// Exact target match: freeze dashboard and restore cursor before printing private key below the box!
+							// Exact target match: freeze dashboard with Found+1 and restore cursor before printing private key below the box!
 							{
 								std::lock_guard<std::mutex> lk(uiMtx);
 								if (useAnsiDash && !dashFrozen) {
@@ -2491,7 +2734,7 @@ bool Rotor::RunPersistentGPUAuto(
 									double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
 									renderDashboardLocked("\xE2\x98\x85 KEY FOUND!", "\033[1;92m",
 										startHex, endHex, prefixCount, skippedWeak, globalPct,
-										emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
+										emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick(), nbFoundKey + 1);
 									printf("\033[?25h\n");
 									fflush(stdout);
 									dashFrozen = true;
@@ -2527,11 +2770,15 @@ bool Rotor::RunPersistentGPUAuto(
 					{
 						double now = Timer::get_tick();
 						std::unique_lock<std::mutex> lk(uiMtx, std::try_to_lock);
-						if (lk.owns_lock() && (now - lastPrint >= 1.0)) {
+						if (lk.owns_lock() && timerPrimed.load(std::memory_order_acquire) && (now - lastPrint >= 1.0)) {
 							double dt = now - lastPrint;
 							double instRate = (double)(curBatchKeys - lastPrintedKeys) / dt;
-							if (emaRate <= 0.0) emaRate = instRate;
-							else emaRate = 0.30 * instRate + 0.70 * emaRate;
+							sessionRateTicks++;
+							if (emaRate <= 0.0 || sessionRateTicks <= 2) {
+								emaRate = instRate;
+							} else {
+								emaRate = 0.35 * instRate + 0.65 * emaRate;
+							}
 
 							double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
 							if (useAnsiDash) {
@@ -2606,6 +2853,7 @@ bool Rotor::RunPersistentGPUAuto(
 
 		double batchSec = Timer::get_tick() - batchStartTime;
 		uint64_t doneKeys = batchKeysDone.load();
+		lastBatchDoneKeys = doneKeys;
 		totalSessionKeys += doneKeys;
 		double batchAvgRate = (batchSec > 0.001) ? ((double)doneKeys / batchSec) : 0.0;
 
@@ -2614,7 +2862,7 @@ bool Rotor::RunPersistentGPUAuto(
 				std::lock_guard<std::mutex> lk(uiMtx);
 				renderDashboardLocked("\xE2\x9C\x97 GPU ERROR", "\033[1;91m",
 					startHex, endHex, prefixCount, skippedWeak, globalPct,
-					emaRate, 0.0, doneKeys, totalBatchKeysD, Timer::get_tick());
+					emaRate, 0.0, doneKeys, totalBatchKeysD, Timer::get_tick(), -1, true);
 				printf("\033[?25h\n");
 				fflush(stdout);
 				dashFrozen = true;
@@ -2635,7 +2883,7 @@ bool Rotor::RunPersistentGPUAuto(
 				double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)doneKeys * 100.0 / totalBatchKeysD) : 0.0;
 				renderDashboardLocked("\xE2\x97\x8F STOPPED", "\033[1;91m",
 					startHex, endHex, prefixCount, skippedWeak, globalPct,
-					emaRate, pct, doneKeys, totalBatchKeysD, Timer::get_tick());
+					emaRate, pct, doneKeys, totalBatchKeysD, Timer::get_tick(), -1, true);
 				printf("\033[?25h\n");
 				fflush(stdout);
 				dashFrozen = true;
@@ -2646,12 +2894,12 @@ bool Rotor::RunPersistentGPUAuto(
 
 		batchesCompleted++;
 		{
-			char lbuf[128];
+			char lbuf[160];
 			if (uiInfo.pureRandom) {
-				snprintf(lbuf, sizeof(lbuf), "Round #%llu  |  %.2fs  |  %s",
+				snprintf(lbuf, sizeof(lbuf), "Round #%llu   |   %.2fs   |   %s",
 					(unsigned long long)batchesCompleted, batchSec, dashFormatRate(batchAvgRate).c_str());
 			} else {
-				snprintf(lbuf, sizeof(lbuf), "%s  |  %.2fs  |  %s",
+				snprintf(lbuf, sizeof(lbuf), "%s   |   %.2fs   |   %s",
 					prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
 			}
 			lastBatchSummary = lbuf;
@@ -2671,7 +2919,7 @@ bool Rotor::RunPersistentGPUAuto(
 		if (dashDrawn) {
 			renderDashboardLocked(anyFound ? "\xE2\x98\x85 KEY FOUND!" : "\xE2\x9C\x93 COMPLETE",
 				"\033[1;92m", curStartHex, curEndHex, curPrefixCount, curSkippedWeak, curGlobalPct,
-				emaRate, 100.0, 0, 1.0, Timer::get_tick());
+				emaRate, 100.0, lastBatchDoneKeys, (double)std::max<uint64_t>(1ULL, lastBatchDoneKeys), Timer::get_tick(), -1, true);
 		}
 		printf("\033[?25h\n");
 		fflush(stdout);

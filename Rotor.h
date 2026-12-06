@@ -43,19 +43,33 @@ struct AutoModeUIInfo {
 	double edgeSkipPct = 0.5;
 	int prefixLen = 9;
 	int suffixLen = 9;
+	int batchSize = 1;
 	std::string historyFile = "smart_history.db";
+	std::string resumeFile = "resume.state";
 	std::string addrPrefixStr;
+	int addrPrefixChars = 0;
+	int addrPrefixRangesCount = 0;
 	std::string prefixOutFile = "Prefix.txt";
 	bool pureRandom = false;
 	uint64_t rKeyBillion = 10;
-	std::string randomRangeStartHex;
-	std::string randomRangeEndHex;
+	std::string globalRangeStartHex;
+	std::string globalRangeEndHex;
+	int globalBits = 0;
+	std::string effRangeStartHex;
+	std::string effRangeEndHex;
+	int varyingBits = 0;
+	int minPop = 0;
+	int maxPop = 0;
+	std::string startTimeStr;
+	std::function<void(uint64_t& intervalsOut, uint64_t& gapsOut, double& globalPctOut)> getHistoryStats;
 };
 
 class Rotor
 {
 
 public:
+
+	static bool InitConsoleUI();
 
 	Rotor(const std::string& inputFile, int compMode, int searchMode, int coinType, bool useGpu, 
 		const std::string& outputFile, bool useSSE, uint32_t maxFound, uint64_t rKey, int nbit2, int next, int zet, int display,
@@ -70,6 +84,7 @@ public:
 	void Search(int nbThread, std::vector<int> gpuId, std::vector<int> gridSize, bool& should_exit);
 	bool ConfigureAddressPrefix(const std::string& fullAddress, int prefixChars, const std::string& prefixFile);
 	const std::string& GetAddrPrefixStr() const { return addrPrefixStr; }
+	int GetAddrPrefixRangesCount() const { return (int)addrPrefixRanges.size(); }
 	uint64_t GetPrefixFoundCount() const { return nbPrefixFound.load(std::memory_order_relaxed); }
 	bool RunPersistentGPUAuto(
 		const std::vector<int>& gpuId,
@@ -132,11 +147,11 @@ private:
 	int searchMode;
 	int coinType;
 
-	bool useGpu;
-	bool endOfSearch;
-	int nbCPUThread;
-	int nbGPUThread;
-	int nbFoundKey;
+	bool useGpu = false;
+	bool endOfSearch = false;
+	int nbCPUThread = 0;
+	int nbGPUThread = 0;
+	int nbFoundKey = 0;
 	uint64_t targetCounter;
 	std::string stroka;
 	std::string outputFile;
