@@ -19,11 +19,16 @@
 #include <stdlib.h>
 
 extern volatile int gThermalPauseRequested;
-#include <stdio.h>
+extern bool gAutoDashboardActive;
 #include <stdio.h>
 #include <time.h>
 #ifndef WIN64
 #include <pthread.h>
+#include <unistd.h>
+#else
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
 #endif
 
 using namespace std;
@@ -1420,14 +1425,137 @@ void Rotor::FindKeyGPU(TH_PARAM * ph)
 }
 
 // ----------------------------------------------------------------------------
-// Persistent GPU Auto-Mode: allocates GPUEngine ONCE and reuses it across
-// unlimited batches with < 5 ms transition latency (zero restart/sleep waste)
+// Fixed-In-Place Colored Terminal Dashboard Helpers (Linux + Windows 10/11)
+// ----------------------------------------------------------------------------
+static bool initAutoConsoleUI() {
+#ifdef WIN64
+	SetConsoleOutputCP(CP_UTF8);
+	HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+	if (hOut != INVALID_HANDLE_VALUE) {
+		DWORD dwMode = 0;
+		if (GetConsoleMode(hOut, &dwMode)) {
+			if (SetConsoleMode(hOut, dwMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+				return true;
+			}
+		}
+	}
+	return false;
+#else
+	return (isatty(STDOUT_FILENO) != 0);
+#endif
+}
+
+static int dashVisibleWidth(const std::string& s) {
+	int w = 0;
+	bool inEsc = false;
+	for (size_t i = 0; i < s.size(); ++i) {
+		unsigned char c = (unsigned char)s[i];
+		if (inEsc) {
+			if (c == 'm' || c == 'K' || c == 'A' || c == 'H' || c == 'h' || c == 'l') inEsc = false;
+			continue;
+		}
+		if (c == 0x1B && i + 1 < s.size() && s[i + 1] == '[') {
+			inEsc = true;
+			++i;
+			continue;
+		}
+		// Count UTF-8 codepoint leading bytes (all symbols used are single-column width)
+		if ((c & 0xC0) != 0x80) w++;
+	}
+	return w;
+}
+
+static std::string dashTrunc(const std::string& s, size_t maxLen) {
+	if (s.size() <= maxLen) return s;
+	if (maxLen <= 3) return s.substr(0, maxLen);
+	return s.substr(0, maxLen - 3) + "...";
+}
+
+static std::string dashFormatRate(double keysPerSec) {
+	char buf[48];
+	if (keysPerSec >= 1e9) {
+		snprintf(buf, sizeof(buf), "%.3f Gk/s", keysPerSec / 1e9);
+	} else if (keysPerSec >= 1e6) {
+		snprintf(buf, sizeof(buf), "%.1f Mk/s", keysPerSec / 1e6);
+	} else {
+		snprintf(buf, sizeof(buf), "%.1f k/s", keysPerSec / 1e3);
+	}
+	return std::string(buf);
+}
+
+static std::string dashFormatDuration(double totalSec) {
+	if (totalSec < 0.0) totalSec = 0.0;
+	uint64_t sec = (uint64_t)totalSec;
+	uint64_t days = sec / 86400ULL;
+	uint64_t hrs  = (sec % 86400ULL) / 3600ULL;
+	uint64_t mins = (sec % 3600ULL) / 60ULL;
+	uint64_t secs = sec % 60ULL;
+	char buf[48];
+	if (days > 0) {
+		snprintf(buf, sizeof(buf), "%llud %02llu:%02llu:%02llu",
+			(unsigned long long)days, (unsigned long long)hrs,
+			(unsigned long long)mins, (unsigned long long)secs);
+	} else {
+		snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu",
+			(unsigned long long)hrs, (unsigned long long)mins, (unsigned long long)secs);
+	}
+	return std::string(buf);
+}
+
+static std::string dashShortGpuName(const std::string& devName) {
+	// Parse "GPU #0 NVIDIA GeForce RTX 5090 (170x128 cores) Grid(680x256)" -> "RTX 5090"
+	std::string s = devName;
+	size_t paren = s.find(" (");
+	if (paren != std::string::npos) s = s.substr(0, paren);
+	const char* prefixes[] = { "NVIDIA GeForce ", "NVIDIA ", "GeForce " };
+	size_t hashPos = s.find('#');
+	if (hashPos != std::string::npos) {
+		size_t sp = s.find(' ', hashPos);
+		if (sp != std::string::npos) s = s.substr(sp + 1);
+	}
+	for (const char* pre : prefixes) {
+		size_t p = s.find(pre);
+		if (p != std::string::npos) {
+			s.erase(p, strlen(pre));
+			break;
+		}
+	}
+	return s;
+}
+
+static std::string dashBoxLine(const std::string& styledInner, int innerWidth) {
+	int vis = dashVisibleWidth(styledInner);
+	int pad = (vis < innerWidth) ? (innerWidth - vis) : 0;
+	std::string out;
+	out.reserve(styledInner.size() + pad + 40);
+	out += "\033[96m\xE2\x95\x91\033[0m"; // ║
+	out += styledInner;
+	if (pad > 0) out.append((size_t)pad, ' ');
+	out += "\033[96m\xE2\x95\x91\033[0m\033[K\n"; // ║ + clear EOL
+	return out;
+}
+
+static std::string dashRuleLine(const char* left, const char* fill, const char* right, int innerWidth) {
+	std::string out;
+	out.reserve(innerWidth * 3 + 32);
+	out += "\033[96m";
+	out += left;
+	for (int i = 0; i < innerWidth; ++i) out += fill;
+	out += right;
+	out += "\033[0m\033[K\n";
+	return out;
+}
+
+// ----------------------------------------------------------------------------
+// Persistent GPU Auto-Mode: allocates GPUEngine ONCE, balances multiple GPUs
+// via Guided Dynamic Work-Stealing, and renders a fixed-in-place colored UI
 // ----------------------------------------------------------------------------
 bool Rotor::RunPersistentGPUAuto(
 	const std::vector<int>& gpuId,
 	const std::vector<int>& gridSize,
 	bool& should_exit,
-	std::function<bool(std::string& startHex, std::string& endHex, std::string& batchLabel, double& globalProgressPct)> getNextBatch,
+	const AutoModeUIInfo& uiInfo,
+	std::function<bool(std::string& startHex, std::string& endHex, std::string& prefixLabel, int& prefixCount, uint64_t& skippedWeak, double& globalProgressPct, bool& isResumed)> getNextBatch,
 	std::function<void(bool foundKey, double batchKeys, double batchSeconds)> onBatchDone)
 {
 #ifndef WITHGPU
@@ -1436,6 +1564,8 @@ bool Rotor::RunPersistentGPUAuto(
 #else
 	int nbGPU = (int)gpuId.size();
 	if (nbGPU <= 0) return false;
+
+	bool useAnsiDash = initAutoConsoleUI();
 
 	struct PersistentCtx {
 		GPUEngine* g = nullptr;
@@ -1479,6 +1609,35 @@ bool Rotor::RunPersistentGPUAuto(
 			g->deviceName.c_str(), g->GetGroupSize(), (unsigned long long)ctxs[gi].stepSize);
 	}
 
+	// Build concise GPU summary label for the fixed dashboard
+	std::string gpuSummary;
+	if (nbGPU == 1) {
+		std::string nm = dashShortGpuName(ctxs[0].g->deviceName);
+		size_t gp = ctxs[0].g->deviceName.find("Grid(");
+		std::string gridStr = (gp != std::string::npos) ? (" " + ctxs[0].g->deviceName.substr(gp)) : "";
+		gpuSummary = "1x " + dashTrunc(nm + gridStr, 36) + "  |  Mode: Persistent";
+	} else {
+		std::string names;
+		for (int gi = 0; gi < nbGPU; ++gi) {
+			if (gi > 0) names += " + ";
+			names += dashShortGpuName(ctxs[gi].g->deviceName);
+		}
+		if (names.size() > 30) {
+			char nbuf[32];
+			snprintf(nbuf, sizeof(nbuf), "%dx CUDA GPUs", nbGPU);
+			names = nbuf;
+		} else {
+			char nbuf[64];
+			snprintf(nbuf, sizeof(nbuf), "%dx %s", nbGPU, names.c_str());
+			names = nbuf;
+		}
+		gpuSummary = names + "  |  Balance: Dynamic";
+	}
+
+	const char* filterDesc = (uiInfo.filterLevel <= 0) ? "Level 0 (Off)" :
+	                         (uiInfo.filterLevel == 1) ? "Level 1 (Standard)" :
+	                                                     "Level 2 (Strict)";
+
 #ifdef WIN64
 	// Named Win32 Event allows supervisor.py on Windows to trigger non-destructive thermal cooldown (0% lost progress)
 	char coolEvtName[128];
@@ -1487,73 +1646,301 @@ bool Rotor::RunPersistentGPUAuto(
 #endif
 
 	uint64_t totalSessionKeys = 0;
+	uint64_t batchesCompleted = 0;
 	double sessionStart = Timer::get_tick();
 	bool anyFound = false;
 
-	while (!should_exit && !anyFound) {
-		std::string startHex, endHex, batchLabel;
-		double globalPct = 0.0;
-		if (!getNextBatch(startHex, endHex, batchLabel, globalPct)) {
-			break;
+	// Fixed-in-place dashboard state (persists across ALL batches — zero scrolling!)
+	const int DASH_INNER_W = 76;
+	const int DASH_LINES = 15;
+	bool dashDrawn = false;
+	bool dashFrozen = false;
+	std::string lastBatchSummary = "Waiting for first batch to complete...";
+
+	std::mutex uiMtx;
+	if (useAnsiDash) {
+		printf("\n\033[?25l"); // Blank separator line + hide cursor
+		fflush(stdout);
+		gAutoDashboardActive = true;
+	}
+
+	auto renderDashboardLocked = [&](const std::string& statusBadge,
+	                                 const std::string& statusColor,
+	                                 const std::string& startHex,
+	                                 const std::string& endHex,
+	                                 int prefixCount,
+	                                 uint64_t skippedWeak,
+	                                 double globalPct,
+	                                 double liveRate,
+	                                 double batchPct,
+	                                 uint64_t curBatchKeys,
+	                                 double totalBatchKeysD,
+	                                 double nowTick) {
+		if (!useAnsiDash || dashFrozen) return;
+
+		std::string frame;
+		frame.reserve(2400);
+		if (dashDrawn) {
+			char upBuf[24];
+			snprintf(upBuf, sizeof(upBuf), "\033[%dA\r", DASH_LINES);
+			frame += upBuf;
 		}
 
-		Int bStart, bEnd, bSpan;
+		// Line 1: Top border
+		frame += dashRuleLine("\xE2\x95\x94", "\xE2\x95\x90", "\xE2\x95\x97", DASH_INNER_W); // ╔═╗
+
+		// Line 2: Header + Live Status Badge
+		{
+			std::string left = "  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[36mPERSISTENT AUTO-MODE\033[0m";
+			std::string right = statusColor + statusBadge + "\033[0m  ";
+			int gap = DASH_INNER_W - dashVisibleWidth(left) - dashVisibleWidth(right);
+			if (gap < 1) gap = 1;
+			std::string row = left + std::string((size_t)gap, ' ') + right;
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 3: Divider
+		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W); // ╠═╣
+
+		// Line 4: Target
+		{
+			std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
+				+ dashTrunc(uiInfo.targetLabel, 58) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 5: GPUs
+		{
+			std::string row = "  \033[96m\xE2\x89\xA1\033[0m \033[37mGPUs      :\033[0m \033[97m"
+				+ dashTrunc(gpuSummary, 58) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 6: Filter & Edge-Skip
+		{
+			char buf[160];
+			snprintf(buf, sizeof(buf), "%s  |  Edge-Skip: %.2f%%  |  Skipped: %llu",
+				filterDesc, uiInfo.edgeSkipPct, (unsigned long long)skippedWeak);
+			std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mFilter    :\033[0m \033[36m"
+				+ dashTrunc(std::string(buf), 58) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 7: Divider
+		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W);
+
+		// Line 8: Current Scanning Range
+		{
+			char pbuf[32];
+			snprintf(pbuf, sizeof(pbuf), "(%d prefix%s)", prefixCount, (prefixCount > 1) ? "es" : "");
+			std::string rng = startHex + " -> " + endHex;
+			std::string row = "  \033[93m\xE2\x96\xB8\033[0m \033[37mScanning  :\033[0m \033[93m"
+				+ dashTrunc(rng, 44) + "\033[0m  \033[90m" + std::string(pbuf) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 9: Progress Bar + % + ETA
+		{
+			const int BAR_W = 34;
+			double clamped = std::max(0.0, std::min(100.0, batchPct));
+			int filled = (int)std::round((clamped / 100.0) * (double)BAR_W);
+			if (filled > BAR_W) filled = BAR_W;
+			std::string bar = "\033[90m[\033[0m\033[92m";
+			for (int i = 0; i < filled; ++i) bar += "\xE2\x96\x88"; // █
+			bar += "\033[90m";
+			for (int i = filled; i < BAR_W; ++i) bar += "\xE2\x96\x91"; // ░
+			bar += "]\033[0m";
+
+			std::string etaStr = "--:--";
+			if (liveRate > 1e6 && totalBatchKeysD > 0.0) {
+				double remKeys = std::max(0.0, totalBatchKeysD - (double)curBatchKeys);
+				double etaSec = remKeys / liveRate;
+				if (etaSec < 3600.0) {
+					char eb[24];
+					snprintf(eb, sizeof(eb), "%02d:%02d", (int)etaSec / 60, (int)etaSec % 60);
+					etaStr = eb;
+				} else {
+					etaStr = dashFormatDuration(etaSec);
+				}
+			}
+			char pbuf[64];
+			snprintf(pbuf, sizeof(pbuf), " %5.1f%%  ", clamped);
+			std::string row = "  \033[92m\xE2\x96\xB8\033[0m \033[37mProgress  :\033[0m " + bar
+				+ "\033[1;97m" + std::string(pbuf) + "\033[0m\033[36mETA " + etaStr + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 10: Total Speed (EMA smoothed) + Session Avg + Batch Keys
+		{
+			double elapsed = std::max(0.001, nowTick - sessionStart);
+			double avgRate = (double)(totalSessionKeys + curBatchKeys) / elapsed;
+			std::string row = "  \033[92m\xE2\x96\xB2\033[0m \033[37mSpeed     :\033[0m \033[1;92m"
+				+ dashFormatRate(liveRate) + "\033[0m \033[90m(\033[36mAvg " + dashFormatRate(avgRate)
+				+ "\033[90m) |\033[0m \033[37mKeys: \033[97m" + formatThousands(curBatchKeys) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 11: Divider
+		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W);
+
+		// Line 12: Global Coverage + Completed Batches + Found
+		{
+			char gbuf[128];
+			snprintf(gbuf, sizeof(gbuf), "%.6f%% covered", globalPct);
+			char bbuf[64];
+			snprintf(bbuf, sizeof(bbuf), "%llu", (unsigned long long)batchesCompleted);
+			char fbuf[32];
+			snprintf(fbuf, sizeof(fbuf), "%d", nbFoundKey);
+			std::string fCol = (nbFoundKey > 0) ? "\033[1;92m" : "\033[97m";
+			std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mGlobal    :\033[0m \033[1;95m"
+				+ std::string(gbuf) + "\033[0m  \033[90m|\033[0m  \033[37mBatches: \033[1;97m"
+				+ std::string(bbuf) + "\033[0m  \033[90m|\033[0m  \033[37mFound: " + fCol
+				+ std::string(fbuf) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 13: Session Uptime + Cumulative Keys
+		{
+			double elapsed = std::max(0.0, nowTick - sessionStart);
+			std::string row = "  \033[36m\xE2\x97\xB7\033[0m \033[37mSession   :\033[0m \033[96m"
+				+ dashFormatDuration(elapsed) + "\033[0m  \033[90m|\033[0m  \033[37mTotal Keys: \033[97m"
+				+ formatThousands(totalSessionKeys + curBatchKeys) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 14: Last Completed Batch Summary (updates in-place — never scrolls!)
+		{
+			std::string row = "  \033[32m\xE2\x9C\x93\033[0m \033[37mLast Done :\033[0m \033[32m"
+				+ dashTrunc(lastBatchSummary, 58) + "\033[0m";
+			frame += dashBoxLine(row, DASH_INNER_W);
+		}
+
+		// Line 15: Bottom border
+		frame += dashRuleLine("\xE2\x95\x9A", "\xE2\x95\x90", "\xE2\x95\x9D", DASH_INNER_W); // ╚═╝
+
+		fwrite(frame.data(), 1, frame.size(), stdout);
+		fflush(stdout);
+		dashDrawn = true;
+	};
+
+	uint64_t totalThreads = 0;
+	for (int gi = 0; gi < nbGPU; gi++) {
+		totalThreads += (uint64_t)ctxs[gi].nbThread;
+	}
+	if (totalThreads == 0) totalThreads = 1;
+
+	double emaRate = 0.0;
+	std::string curStartHex, curEndHex;
+	int curPrefixCount = 1;
+	uint64_t curSkippedWeak = 0;
+	double curGlobalPct = 0.0;
+
+	while (!should_exit && !anyFound) {
+		std::string startHex, endHex, prefixLabel;
+		int prefixCount = 1;
+		uint64_t skippedWeak = 0;
+		double globalPct = 0.0;
+		bool isResumed = false;
+		if (!getNextBatch(startHex, endHex, prefixLabel, prefixCount, skippedWeak, globalPct, isResumed)) {
+			break;
+		}
+		curStartHex = startHex;
+		curEndHex = endHex;
+		curPrefixCount = prefixCount;
+		curSkippedWeak = skippedWeak;
+		curGlobalPct = globalPct;
+		if (isResumed && batchesCompleted == 0) {
+			lastBatchSummary = "Resumed interrupted batch " + prefixLabel;
+		}
+
+		Int bStart, bEnd, bSpan, batchEndExcl;
 		bStart.SetBase16(startHex.c_str());
 		bEnd.SetBase16(endHex.c_str());
 		bSpan.Set(&bEnd);
 		bSpan.Sub(&bStart);
 		bSpan.AddOne();
-
-		// Proportional multi-GPU work split weighted by each GPU's nbThread (auto-balances mixed GPUs e.g. RTX 5090 + 5080)
-		uint64_t totalThreads = 0;
-		for (int gi = 0; gi < nbGPU; gi++) {
-			totalThreads += (uint64_t)ctxs[gi].nbThread;
-		}
-		if (totalThreads == 0) totalThreads = 1;
-
-		std::vector<Int> gpuSubStart(nbGPU), gpuSubEnd(nbGPU);
-		Int unitSpan(&bSpan);
-		Int totThInt;
-		totThInt.SetInt64(totalThreads);
-		unitSpan.Div(&totThInt);
-		bool useProportional = !unitSpan.IsZero();
-
-		Int equalSpan(&bSpan);
-		Int nbGpuInt;
-		nbGpuInt.SetInt32(nbGPU);
-		equalSpan.Div(&nbGpuInt);
-
-		Int cursor(&bStart);
-		for (int gi = 0; gi < nbGPU; gi++) {
-			gpuSubStart[gi].Set(&cursor);
-			if (gi == nbGPU - 1) {
-				gpuSubEnd[gi].Set(&bEnd);
-				gpuSubEnd[gi].AddOne();
-			} else {
-				Int share;
-				if (useProportional) {
-					share.Set(&unitSpan);
-					share.Mult((uint64_t)ctxs[gi].nbThread);
-				} else {
-					share.Set(&equalSpan);
-				}
-				if (share.IsZero()) share.SetInt32(1);
-				cursor.Add(&share);
-				gpuSubEnd[gi].Set(&cursor);
-			}
-		}
+		batchEndExcl.Set(&bEnd);
+		batchEndExcl.AddOne();
 
 		double totalBatchKeysD = bSpan.ToDouble();
 
-		printf("\n[+] Global: %.6f%% | %s | Scanning %s:%s\n",
-			globalPct, batchLabel.c_str(), startHex.c_str(), endHex.c_str());
-		fflush(stdout);
+		// Guided Dynamic Work-Stealing Queue across ALL GPUs:
+		// Keeps mixed GPUs (e.g. RTX 5090 + RTX 5080) busy together up to ~99% with minimal ResetKeys calls!
+		std::mutex workMtx;
+		Int nextCursor(&bStart);
+
+		Int floorBaseUnit(&bSpan);
+		Int div64Tot;
+		div64Tot.SetInt64(totalThreads * 64ULL);
+		floorBaseUnit.Div(&div64Tot);
+
+		auto claimNextChunk = [&](int gi, Int& outStart, Int& outEnd) -> bool {
+			std::lock_guard<std::mutex> lk(workMtx);
+			if (nextCursor.IsGreaterOrEqual(&batchEndExcl)) return false;
+
+			if (nbGPU == 1) {
+				outStart.Set(&nextCursor);
+				outEnd.Set(&batchEndExcl);
+				nextCursor.Set(&batchEndExcl);
+				return true;
+			}
+
+			Int rem(&batchEndExcl);
+			rem.Sub(&nextCursor);
+
+			// Guided dynamic chunk: take ~50% of remaining work weighted by GPU thread capacity
+			Int denom;
+			denom.SetInt64(totalThreads * 2ULL);
+			Int unit(&rem);
+			unit.Div(&denom);
+			Int chunk(&unit);
+			chunk.Mult((uint64_t)ctxs[gi].nbThread);
+
+			// Per-GPU minimum chunk floor so ResetKeys stays < 0.05% while tail stays < 1.5%
+			Int floorChunk(&floorBaseUnit);
+			floorChunk.Mult((uint64_t)ctxs[gi].nbThread);
+			uint64_t minStepsKeys = (uint64_t)ctxs[gi].nbThread * ctxs[gi].stepSize * 2ULL;
+			Int minStepsInt;
+			minStepsInt.SetInt64(minStepsKeys);
+			if (floorChunk.IsLower(&minStepsInt)) {
+				floorChunk.Set(&minStepsInt);
+			}
+			if (chunk.IsLower(&floorChunk)) {
+				chunk.Set(&floorChunk);
+			}
+
+			// Absorb tiny leftover slivers (< half floor) to prevent micro-chunks
+			Int halfFloor(&floorChunk);
+			halfFloor.ShiftR(1);
+			Int chunkPlusHalf(&chunk);
+			chunkPlusHalf.Add(&halfFloor);
+			if (rem.IsLowerOrEqual(&chunkPlusHalf)) {
+				chunk.Set(&rem);
+			}
+			if (chunk.IsGreater(&rem)) chunk.Set(&rem);
+			if (chunk.IsZero()) chunk.SetInt32(1);
+
+			outStart.Set(&nextCursor);
+			nextCursor.Add(&chunk);
+			outEnd.Set(&nextCursor);
+			return true;
+		};
+
+		if (useAnsiDash) {
+			std::lock_guard<std::mutex> lk(uiMtx);
+			renderDashboardLocked("\xE2\x97\x8F SCANNING", "\033[1;92m",
+				startHex, endHex, prefixCount, skippedWeak, globalPct,
+				emaRate, 0.0, 0, totalBatchKeysD, Timer::get_tick());
+		} else {
+			printf("\n[+] Global: %.6f%% | Batch: %d prefix | SkippedWeak: %llu | Scanning %s:%s\n",
+				globalPct, prefixCount, (unsigned long long)skippedWeak, startHex.c_str(), endHex.c_str());
+			fflush(stdout);
+		}
 
 		std::atomic<uint64_t> batchKeysDone{0};
 		std::atomic<bool> batchFound{false};
 		std::atomic<bool> batchError{false};
 		std::atomic<uint64_t> thermalEpoch{0};
-		std::mutex printMtx;
 		double batchStartTime = Timer::get_tick();
 		double lastPrint = batchStartTime;
 		uint64_t lastPrintedKeys = 0;
@@ -1566,165 +1953,208 @@ bool Rotor::RunPersistentGPUAuto(
 			// Bind this worker OS thread to its assigned CUDA device (required for multi-GPU streams/kernels!)
 			c.g->BindDevice();
 
-			Int subStart(&gpuSubStart[gi]);
-			Int subEnd(&gpuSubEnd[gi]);
-			Int subSpan(&subEnd);
-			subSpan.Sub(&subStart);
-
-			Int thInt;
-			thInt.SetInt32(c.nbThread);
-			Int perThread(&subSpan);
-			perThread.Div(&thInt);
-			Int perThreadTargetInt(&perThread);
-			perThreadTargetInt.AddOne(); // ceiling so zero tail keys are ever skipped!
-
-			uint64_t perThreadTarget = perThreadTargetInt.bits64[0];
-			if (perThreadTargetInt.bits64[1] != 0 || perThreadTargetInt.bits64[2] != 0 || perThreadTargetInt.bits64[3] != 0) {
-				perThreadTarget = UINT64_MAX;
-			}
-
-			// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
-			int groupSize = c.g->GetGroupSize();
-			Int tRangeStart2(&subStart);
-			for (int i = 0; i < c.nbThread; i++) {
-				c.keys[i].Set(&tRangeStart2);
-				tRangeStart2.Add(&perThread);
-			}
-
-			bool canStep = !perThread.IsZero();
-			Point stepP;
-			if (canStep) {
-				stepP = secp->ComputePublicKey(&perThread);
-			}
-
-			int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
-			auto initWorker = [&](int tid) {
-				int startIdx = (c.nbThread * tid) / numWorkers;
-				int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
-				if (startIdx >= endIdx) return;
-
-				Int k(&c.keys[startIdx]);
-				k.Add((uint64_t)(groupSize / 2));
-				Point cur = secp->ComputePublicKey(&k);
-				c.p[startIdx] = cur;
-
-				for (int i = startIdx + 1; i < endIdx; i++) {
-					if (canStep && !cur.x.IsEqual(&stepP.x)) {
-						cur = secp->AddDirect(cur, stepP);
-					} else {
-						Int ki(&c.keys[i]);
-						ki.Add((uint64_t)(groupSize / 2));
-						cur = secp->ComputePublicKey(&ki);
-					}
-					c.p[i] = cur;
-				}
-			};
-			if (numWorkers <= 1) {
-				initWorker(0);
-			} else {
-				std::vector<std::thread> workers;
-				workers.reserve(numWorkers);
-				for (int t = 0; t < numWorkers; t++) workers.emplace_back(initWorker, t);
-				for (auto& th : workers) th.join();
-			}
-
-			if (!c.g->ResetKeys(c.p)) {
-				batchError.store(true);
-				return;
-			}
-
 			std::vector<ITEM> found;
-			uint64_t stepOffset = 0;
 			uint64_t seenThermalEpoch = thermalEpoch.load(std::memory_order_relaxed);
+			Int subStart, subEnd;
 
-			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)) {
-				bool ok = false;
-				switch (searchMode) {
-				case (int)SEARCH_MODE_MA: ok = c.g->LaunchSEARCH_MODE_MA(found, false); break;
-				case (int)SEARCH_MODE_MX: ok = c.g->LaunchSEARCH_MODE_MX(found, false); break;
-				case (int)SEARCH_MODE_SA: ok = c.g->LaunchSEARCH_MODE_SA(found, false); break;
-				case (int)SEARCH_MODE_SX: ok = c.g->LaunchSEARCH_MODE_SX(found, false); break;
-				default: ok = false; break;
-				}
-				if (!ok) {
-					batchError.store(true);
-					break;
+			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)
+			       && claimNextChunk(gi, subStart, subEnd))
+			{
+				Int subSpan(&subEnd);
+				subSpan.Sub(&subStart);
+
+				Int thInt;
+				thInt.SetInt32(c.nbThread);
+				Int perThread(&subSpan);
+				perThread.Div(&thInt);
+				Int perThreadTargetInt(&perThread);
+				perThreadTargetInt.AddOne(); // ceiling so zero tail keys are ever skipped!
+
+				uint64_t perThreadTarget = perThreadTargetInt.bits64[0];
+				if (perThreadTargetInt.bits64[1] != 0 || perThreadTargetInt.bits64[2] != 0 || perThreadTargetInt.bits64[3] != 0) {
+					perThreadTarget = UINT64_MAX;
 				}
 
-				for (size_t i = 0; i < found.size(); i++) {
-					ITEM& it = found[i];
-					Int matchKey(&c.keys[it.thId]);
-					matchKey.Add(stepOffset);
-					bool verified = false;
-					if (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_MA) {
-						if (coinType == COIN_BTC) {
-							std::string addr = secp->GetAddress(it.mode, it.hash);
-							verified = checkPrivKey(addr, matchKey, it.incr, it.mode);
+				// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
+				int groupSize = c.g->GetGroupSize();
+				Int tRangeStart2(&subStart);
+				for (int i = 0; i < c.nbThread; i++) {
+					c.keys[i].Set(&tRangeStart2);
+					tRangeStart2.Add(&perThread);
+				}
+
+				bool canStep = !perThread.IsZero();
+				Point stepP;
+				if (canStep) {
+					stepP = secp->ComputePublicKey(&perThread);
+				}
+
+				int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
+				auto initWorker = [&](int tid) {
+					int startIdx = (c.nbThread * tid) / numWorkers;
+					int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
+					if (startIdx >= endIdx) return;
+
+					Int k(&c.keys[startIdx]);
+					k.Add((uint64_t)(groupSize / 2));
+					Point cur = secp->ComputePublicKey(&k);
+					c.p[startIdx] = cur;
+
+					for (int i = startIdx + 1; i < endIdx; i++) {
+						if (canStep && !cur.x.IsEqual(&stepP.x)) {
+							cur = secp->AddDirect(cur, stepP);
 						} else {
-							std::string addr = secp->GetAddressETH(it.hash);
-							verified = checkPrivKeyETH(addr, matchKey, it.incr);
+							Int ki(&c.keys[i]);
+							ki.Add((uint64_t)(groupSize / 2));
+							cur = secp->ComputePublicKey(&ki);
 						}
-					} else {
-						verified = checkPrivKeyX(matchKey, it.incr, it.mode);
+						c.p[i] = cur;
 					}
-					if (verified) {
+				};
+				if (numWorkers <= 1) {
+					initWorker(0);
+				} else {
+					std::vector<std::thread> workers;
+					workers.reserve(numWorkers);
+					for (int t = 0; t < numWorkers; t++) workers.emplace_back(initWorker, t);
+					for (auto& th : workers) th.join();
+				}
+
+				if (!c.g->ResetKeys(c.p)) {
+					batchError.store(true);
+					return;
+				}
+
+				uint64_t stepOffset = 0;
+
+				while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)) {
+					bool ok = false;
+					switch (searchMode) {
+					case (int)SEARCH_MODE_MA: ok = c.g->LaunchSEARCH_MODE_MA(found, false); break;
+					case (int)SEARCH_MODE_MX: ok = c.g->LaunchSEARCH_MODE_MX(found, false); break;
+					case (int)SEARCH_MODE_SA: ok = c.g->LaunchSEARCH_MODE_SA(found, false); break;
+					case (int)SEARCH_MODE_SX: ok = c.g->LaunchSEARCH_MODE_SX(found, false); break;
+					default: ok = false; break;
+					}
+					if (!ok) {
+						batchError.store(true);
+						break;
+					}
+
+					if (!found.empty()) {
+						// Freeze dashboard and restore cursor before printing the discovered private key below the box!
 						{
-							std::lock_guard<std::mutex> lk(printMtx);
-							nbFoundKey++;
+							std::lock_guard<std::mutex> lk(uiMtx);
+							if (useAnsiDash && !dashFrozen) {
+								uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
+								double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
+								renderDashboardLocked("\xE2\x98\x85 KEY FOUND!", "\033[1;92m",
+									startHex, endHex, prefixCount, skippedWeak, globalPct,
+									emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
+								printf("\033[?25h\n");
+								fflush(stdout);
+								dashFrozen = true;
+								gAutoDashboardActive = false;
+							}
 						}
-						batchFound.store(true);
+						for (size_t i = 0; i < found.size(); i++) {
+							ITEM& it = found[i];
+							Int matchKey(&c.keys[it.thId]);
+							matchKey.Add(stepOffset);
+							bool verified = false;
+							if (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_MA) {
+								if (coinType == COIN_BTC) {
+									std::string addr = secp->GetAddress(it.mode, it.hash);
+									verified = checkPrivKey(addr, matchKey, it.incr, it.mode);
+								} else {
+									std::string addr = secp->GetAddressETH(it.hash);
+									verified = checkPrivKeyETH(addr, matchKey, it.incr);
+								}
+							} else {
+								verified = checkPrivKeyX(matchKey, it.incr, it.mode);
+							}
+							if (verified) {
+								{
+									std::lock_guard<std::mutex> lk(uiMtx);
+									nbFoundKey++;
+								}
+								batchFound.store(true);
+							}
+						}
 					}
-				}
 
-				stepOffset += c.stepSize;
-				uint64_t iterKeys = c.stepSize * (uint64_t)c.nbThread;
-				uint64_t curBatchKeys = batchKeysDone.fetch_add(iterKeys, std::memory_order_relaxed) + iterKeys;
+					stepOffset += c.stepSize;
+					uint64_t iterKeys = c.stepSize * (uint64_t)c.nbThread;
+					uint64_t curBatchKeys = batchKeysDone.fetch_add(iterKeys, std::memory_order_relaxed) + iterKeys;
 
-				{
-					double now = Timer::get_tick();
-					std::unique_lock<std::mutex> lk(printMtx, std::try_to_lock);
-					if (lk.owns_lock() && (now - lastPrint >= 1.0)) {
-						double instRate = (double)(curBatchKeys - lastPrintedKeys) / (now - lastPrint);
-						double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
-						double elapsed = now - sessionStart;
-						printf("\r  [GPU: %.3f Gk/s] [Batch: %5.1f%%] [BatchKeys: %s] [Session: %.0fs]   ",
-							instRate / 1e9, pct, formatThousands(curBatchKeys).c_str(), elapsed);
-						fflush(stdout);
-						lastPrint = now;
-						lastPrintedKeys = curBatchKeys;
+					{
+						double now = Timer::get_tick();
+						std::unique_lock<std::mutex> lk(uiMtx, std::try_to_lock);
+						if (lk.owns_lock() && (now - lastPrint >= 1.0)) {
+							double dt = now - lastPrint;
+							double instRate = (double)(curBatchKeys - lastPrintedKeys) / dt;
+							if (emaRate <= 0.0) emaRate = instRate;
+							else emaRate = 0.30 * instRate + 0.70 * emaRate;
+
+							double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
+							if (useAnsiDash) {
+								renderDashboardLocked("\xE2\x97\x8F SCANNING", "\033[1;92m",
+									startHex, endHex, prefixCount, skippedWeak, globalPct,
+									emaRate, pct, curBatchKeys, totalBatchKeysD, now);
+							} else {
+								double elapsed = now - sessionStart;
+								printf("\r  [GPU: %.3f Gk/s] [Batch: %5.1f%%] [BatchKeys: %s] [Session: %.0fs]   ",
+									emaRate / 1e9, pct, formatThousands(curBatchKeys).c_str(), elapsed);
+								fflush(stdout);
+							}
+							lastPrint = now;
+							lastPrintedKeys = curBatchKeys;
+						}
 					}
-				}
 
-				if (stepOffset >= perThreadTarget) {
-					break;
-				}
+					if (stepOffset >= perThreadTarget) {
+						break;
+					}
 
-				// Non-destructive thermal pause (SIGUSR1 on Linux / Win32 Event on Windows): cools ALL GPUs cleanly without losing batch progress!
+					// Non-destructive thermal pause (SIGUSR1 on Linux / Win32 Event on Windows): cools ALL GPUs cleanly without losing progress!
 #ifdef WIN64
-				if (gi == 0 && hCoolEvt && WaitForSingleObject(hCoolEvt, 0) == WAIT_OBJECT_0) {
-					gThermalPauseRequested = 1;
-				}
+					if (gi == 0 && hCoolEvt && WaitForSingleObject(hCoolEvt, 0) == WAIT_OBJECT_0) {
+						gThermalPauseRequested = 1;
+					}
 #endif
-				if (gThermalPauseRequested && !should_exit) {
-					std::lock_guard<std::mutex> lk(printMtx);
-					if (gThermalPauseRequested) {
-						gThermalPauseRequested = 0;
-						thermalEpoch.fetch_add(1, std::memory_order_release);
-						double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
-						printf("\n  [THERMAL] GPU cooling pause 25s (preserving progress at %.1f%%)...\n", pct);
-						fflush(stdout);
+					if (gThermalPauseRequested && !should_exit) {
+						std::lock_guard<std::mutex> lk(uiMtx);
+						if (gThermalPauseRequested) {
+							gThermalPauseRequested = 0;
+							thermalEpoch.fetch_add(1, std::memory_order_release);
+							if (!useAnsiDash) {
+								double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)curBatchKeys * 100.0 / totalBatchKeysD) : 0.0;
+								printf("\n  [THERMAL] GPU cooling pause 25s (preserving progress at %.1f%%)...\n", pct);
+								fflush(stdout);
+							}
+						}
 					}
-				}
-				uint64_t curThermalEp = thermalEpoch.load(std::memory_order_acquire);
-				if (curThermalEp > seenThermalEpoch && !should_exit) {
-					seenThermalEpoch = curThermalEp;
-					c.g->Sync();
-					for (int sec = 0; sec < 25 && !should_exit; ++sec) {
-						Timer::SleepMillis(1000);
+					uint64_t curThermalEp = thermalEpoch.load(std::memory_order_acquire);
+					if (curThermalEp > seenThermalEpoch && !should_exit) {
+						seenThermalEpoch = curThermalEp;
+						c.g->Sync();
+						for (int sec = 25; sec > 0 && !should_exit; --sec) {
+							if (gi == 0 && useAnsiDash) {
+								std::lock_guard<std::mutex> lk(uiMtx);
+								char cb[32];
+								snprintf(cb, sizeof(cb), "\xE2\x97\x8F COOLING %02ds", sec);
+								uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
+								double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
+								renderDashboardLocked(std::string(cb), "\033[1;93m",
+									startHex, endHex, prefixCount, skippedWeak, globalPct,
+									emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
+							}
+							Timer::SleepMillis(1000);
+						}
+						std::lock_guard<std::mutex> lk(uiMtx);
+						lastPrint = Timer::get_tick();
+						lastPrintedKeys = batchKeysDone.load(std::memory_order_relaxed);
 					}
-					std::lock_guard<std::mutex> lk(printMtx);
-					lastPrint = Timer::get_tick();
-					lastPrintedKeys = batchKeysDone.load(std::memory_order_relaxed);
 				}
 			}
 		};
@@ -1740,12 +2170,19 @@ bool Rotor::RunPersistentGPUAuto(
 		double batchSec = Timer::get_tick() - batchStartTime;
 		uint64_t doneKeys = batchKeysDone.load();
 		totalSessionKeys += doneKeys;
-		printf("\r  [DONE] Batch: %.2fs | Avg: %.3f Gk/s | Keys: %s                      \n",
-			batchSec, (batchSec > 0.001) ? ((double)doneKeys / batchSec / 1e9) : 0.0,
-			formatThousands(doneKeys).c_str());
-		fflush(stdout);
+		double batchAvgRate = (batchSec > 0.001) ? ((double)doneKeys / batchSec) : 0.0;
 
 		if (batchError.load()) {
+			if (useAnsiDash && !dashFrozen) {
+				std::lock_guard<std::mutex> lk(uiMtx);
+				renderDashboardLocked("\xE2\x9C\x97 GPU ERROR", "\033[1;91m",
+					startHex, endHex, prefixCount, skippedWeak, globalPct,
+					emaRate, 0.0, doneKeys, totalBatchKeysD, Timer::get_tick());
+				printf("\033[?25h\n");
+				fflush(stdout);
+				dashFrozen = true;
+				gAutoDashboardActive = false;
+			}
 			printf("[!] GPU error encountered - aborting without marking range complete.\n");
 			break;
 		}
@@ -1756,10 +2193,47 @@ bool Rotor::RunPersistentGPUAuto(
 		}
 		if (should_exit) {
 			// Interrupted mid-batch: do NOT mark range scanned so resume.state preserves it!
+			if (useAnsiDash && !dashFrozen) {
+				std::lock_guard<std::mutex> lk(uiMtx);
+				double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)doneKeys * 100.0 / totalBatchKeysD) : 0.0;
+				renderDashboardLocked("\xE2\x97\x8F STOPPED", "\033[1;91m",
+					startHex, endHex, prefixCount, skippedWeak, globalPct,
+					emaRate, pct, doneKeys, totalBatchKeysD, Timer::get_tick());
+				printf("\033[?25h\n");
+				fflush(stdout);
+				dashFrozen = true;
+				gAutoDashboardActive = false;
+			}
 			break;
 		}
 
+		batchesCompleted++;
+		{
+			char lbuf[128];
+			snprintf(lbuf, sizeof(lbuf), "%s  |  %.2fs  |  %s",
+				prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
+			lastBatchSummary = lbuf;
+		}
+		if (!useAnsiDash) {
+			printf("\r  [DONE] Batch: %.2fs | Avg: %s | Keys: %s                      \n",
+				batchSec, dashFormatRate(batchAvgRate).c_str(), formatThousands(doneKeys).c_str());
+			fflush(stdout);
+		}
+
 		onBatchDone(false, (double)doneKeys, batchSec);
+	}
+
+	// Always restore cursor cleanly when leaving persistent auto-mode
+	if (useAnsiDash && !dashFrozen) {
+		std::lock_guard<std::mutex> lk(uiMtx);
+		if (dashDrawn) {
+			renderDashboardLocked(anyFound ? "\xE2\x98\x85 KEY FOUND!" : "\xE2\x9C\x93 COMPLETE",
+				"\033[1;92m", curStartHex, curEndHex, curPrefixCount, curSkippedWeak, curGlobalPct,
+				emaRate, 100.0, 0, 1.0, Timer::get_tick());
+		}
+		printf("\033[?25h\n");
+		fflush(stdout);
+		gAutoDashboardActive = false;
 	}
 
 	for (int gi = 0; gi < nbGPU; gi++) {

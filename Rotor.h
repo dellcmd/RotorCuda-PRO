@@ -36,6 +36,15 @@ typedef struct {
 } TH_PARAM;
 
 
+struct AutoModeUIInfo {
+	std::string targetLabel;
+	int filterLevel = 2;
+	double edgeSkipPct = 0.5;
+	int prefixLen = 9;
+	int suffixLen = 9;
+	std::string historyFile = "smart_history.db";
+};
+
 class Rotor
 {
 
@@ -56,7 +65,8 @@ public:
 		const std::vector<int>& gpuId,
 		const std::vector<int>& gridSize,
 		bool& should_exit,
-		std::function<bool(std::string& startHex, std::string& endHex, std::string& batchLabel, double& globalProgressPct)> getNextBatch,
+		const AutoModeUIInfo& uiInfo,
+		std::function<bool(std::string& startHex, std::string& endHex, std::string& prefixLabel, int& prefixCount, uint64_t& skippedWeak, double& globalProgressPct, bool& isResumed)> getNextBatch,
 		std::function<void(bool foundKey, double batchKeys, double batchSeconds)> onBatchDone);
 	void FindKeyCPU(TH_PARAM* p);
 	void FindKeyGPU(TH_PARAM* p);

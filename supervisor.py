@@ -218,8 +218,8 @@ def main():
                     last_temp_check = time.time()
                     temp = get_gpu_temp(args.gpui, smi_path)
                     if temp is not None and temp >= args.max_temp:
-                        print(f"\n[!] GPU temp {temp}°C >= {args.max_temp}°C — sending non-destructive cooldown pause (0% progress lost)...")
-                        trigger_thermal_pause(proc)
+                        if not trigger_thermal_pause(proc):
+                            print(f"\n[!] GPU temp {temp}°C >= {args.max_temp}°C — cooldown trigger failed.")
                         last_temp_check = time.time() + COOLDOWN_SEC
 
                 time.sleep(0.5)

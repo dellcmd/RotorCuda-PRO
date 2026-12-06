@@ -569,11 +569,12 @@ int AutoMode::run(int argc, char** argv,
     bool hasResumeTail = false;
     bool hasActiveBatch = false;
 
-    auto getNextBatch = [&](string& outStartHex, string& outEndHex, string& outLabel, double& outGlobalPct) -> bool {
+    auto getNextBatch = [&](string& outStartHex, string& outEndHex, string& outPrefixLabel,
+                            int& outPrefixCount, uint64_t& outSkippedWeak,
+                            double& outGlobalPct, bool& outIsResumed) -> bool {
         if (should_exit) return false;
         for (const auto& fn : FOUND_FILES) {
             if (file_exists(fn)) {
-                printf("\n[!!!] STOPPING: Found file detected (%s).\n", fn.c_str());
                 return false;
             }
         }
@@ -582,26 +583,23 @@ int AutoMode::run(int argc, char** argv,
         int cnt = 0;
         hasResumeTail = false;
         resumeTailEnd = 0;
+        outIsResumed = false;
 
         if (resume.exists() && resume.load(s, e)) {
             if (s >= globalMin && e <= globalMax && e >= s) {
-                // Chunk large multi-prefix resume ranges by cfg.batchSize so progress saves every ~56s!
+                // Chunk large multi-prefix resume ranges by cfg.batchSize so progress saves every batch!
                 unsigned long long totalRem = e - s + 1;
                 if (totalRem > (unsigned long long)cfg.batchSize) {
                     hasResumeTail = true;
                     resumeTailEnd = e;
                     e = s + (unsigned long long)cfg.batchSize - 1;
                     cnt = cfg.batchSize;
-                    printf("  [*] Resuming chunk %s..%s (%d prefix, %llu remaining in queued resume)\n",
-                           u64_to_hex(s, prefixLen).c_str(), u64_to_hex(e, prefixLen).c_str(),
-                           cnt, totalRem - (unsigned long long)cnt);
                 } else {
                     cnt = (int)totalRem;
-                    printf("  [*] Resuming interrupted batch: %s..%s (%d prefix)\n",
-                           u64_to_hex(s, prefixLen).c_str(), u64_to_hex(e, prefixLen).c_str(), cnt);
                 }
+                outIsResumed = true;
             } else {
-                // Resume state belongs to a different range/prefix length — clear it
+                // Resume state belongs to a different range/prefix length - clear it
                 resume.removeFile();
                 cnt = 0;
             }
@@ -609,7 +607,6 @@ int AutoMode::run(int argc, char** argv,
 
         if (cnt == 0) {
             if (!history.pick_next_batch(cfg.batchSize, s, cnt)) {
-                printf("\n[***] ALL RANGES SCANNED! NO KEY FOUND.\n");
                 return false;
             }
             e = s + (unsigned long long)cnt - 1;
@@ -620,23 +617,20 @@ int AutoMode::run(int argc, char** argv,
         activeEnd   = e;
         hasActiveBatch = true;
 
-        outStartHex = u64_to_hex(s, prefixLen) + suffixStart;
-        outEndHex   = u64_to_hex(e, prefixLen) + suffixEnd;
+        string sPre = u64_to_hex(s, prefixLen);
+        string ePre = u64_to_hex(e, prefixLen);
+        outStartHex = sPre + suffixStart;
+        outEndHex   = ePre + suffixEnd;
+        outPrefixLabel = (s == e) ? sPre : (sPre + ".." + ePre);
+        outPrefixCount = cnt;
+        outSkippedWeak = history.get_skipped_weak();
         outGlobalPct = history.get_progress();
-
-        char lbuf[128];
-        snprintf(lbuf, sizeof(lbuf), "Batch: %d prefix | SkippedWeak: %llu",
-                 cnt, (unsigned long long)history.get_skipped_weak());
-        outLabel = string(lbuf);
         return true;
     };
 
     auto onBatchDone = [&](bool foundKey, double /*batchKeys*/, double /*batchSeconds*/) {
         if (!hasActiveBatch) return;
         if (foundKey) {
-            printf("\n##################################################\n");
-            printf("###          KEY FOUND - STOPPING NOW          ###\n");
-            printf("##################################################\n");
             resume.removeFile();
             history.compact_save();
             hasActiveBatch = false;
@@ -663,13 +657,30 @@ int AutoMode::run(int argc, char** argv,
                       rStartHex, rEndHex, should_exit);
     }
 
+    AutoModeUIInfo uiInfo;
+    if (searchMode == (int)SEARCH_MODE_SA) {
+        uiInfo.targetLabel = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
+    } else if (searchMode == (int)SEARCH_MODE_SX) {
+        uiInfo.targetLabel = "XPoint: " + targetAddress;
+    } else {
+        uiInfo.targetLabel = string("Multi-Target (") + inputFile + ")";
+    }
+    uiInfo.filterLevel = cfg.filterLevel;
+    uiInfo.edgeSkipPct = cfg.edgeSkipPct;
+    uiInfo.prefixLen = prefixLen;
+    uiInfo.suffixLen = suffixLen;
+    uiInfo.historyFile = cfg.historyFile;
+
     if (useGpu) {
-        v->RunPersistentGPUAuto(gpuId, gridSize, should_exit, getNextBatch, onBatchDone);
+        v->RunPersistentGPUAuto(gpuId, gridSize, should_exit, uiInfo, getNextBatch, onBatchDone);
     } else {
         // CPU fallback loop
-        string sHex, eHex, label;
+        string sHex, eHex, pLabel;
+        int pCnt = 0;
+        uint64_t skipW = 0;
         double gPct = 0.0;
-        while (!should_exit && getNextBatch(sHex, eHex, label, gPct)) {
+        bool isRes = false;
+        while (!should_exit && getNextBatch(sHex, eHex, pLabel, pCnt, skipW, gPct, isRes)) {
             Rotor* cpuR = (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_SX)
                 ? new Rotor(hashORxpoint, compMode, searchMode, coinType, false, outputFile, useSSE,
                             maxFound, rKey, nbit2, next, zet, display, sHex, eHex, should_exit)

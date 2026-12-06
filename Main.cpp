@@ -19,6 +19,7 @@
 using namespace std;
 bool should_exit = false;
 volatile int gThermalPauseRequested = 0;
+bool gAutoDashboardActive = false;
 
 // ----------------------------------------------------------------------------
 void usage()
@@ -193,11 +194,13 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 	case CTRL_BREAK_EVENT:
 	case CTRL_CLOSE_EVENT:
 		if (should_exit) {
-			printf("\n\n  FORCE EXIT\n");
+			printf("\033[?25h\n\n  FORCE EXIT\n");
 			return FALSE;
 		}
-		printf("\n\n  [!] Stop signal detected - finishing current step and saving state safely...\n");
-		fflush(stdout);
+		if (!gAutoDashboardActive) {
+			printf("\n\n  [!] Stop signal detected - finishing current step and saving state safely...\n");
+			fflush(stdout);
+		}
 		should_exit = true;
 		return TRUE;
 
@@ -208,10 +211,12 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 #else
 void CtrlHandler(int signum) {
 	if (should_exit) {
-		printf("\n\n  FORCE EXIT\n");
+		printf("\033[?25h\n\n  FORCE EXIT\n");
 		exit(signum);
 	}
-	printf("\n\n  [!] Ctrl+C detected - finishing current step and saving state safely...\n");
+	if (!gAutoDashboardActive) {
+		printf("\n\n  [!] Ctrl+C detected - finishing current step and saving state safely...\n");
+	}
 	should_exit = true;
 }
 
