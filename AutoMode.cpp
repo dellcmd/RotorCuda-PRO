@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <memory>
 #include <sys/stat.h>
 #include <cstdio>
 #ifdef WIN64
@@ -505,12 +506,33 @@ int AutoMode::run(int argc, char** argv,
                   const string& inputFile,
                   const AutoModeConfig& cfg)
 {
-    // 1. Resolve global range (use CLI --range if provided, else default Puzzle 71)
+    // 1. Resolve global range (use CLI --range if provided; for --random without --range use -n/-z or full 256-bit!)
     string rStartHex = globalRangeStart;
     string rEndHex   = globalRangeEnd;
-    if (rStartHex.empty() || rStartHex == "0" || rEndHex.empty() || rEndHex == "0") {
-        rStartHex = "400000000000000000";
-        rEndHex   = "7fffffffffffffffff";
+    bool hasExplicitRange = (!rStartHex.empty() && rStartHex != "0" && !rEndHex.empty() && rEndHex != "0");
+    if (!hasExplicitRange) {
+        if (cfg.pureRandom) {
+            if (next > 0 && next <= 256) {
+                Int lo((uint64_t)1);
+                if (next > 1) lo.ShiftL(next - 1);
+                int hiBits = (zet > next && zet <= 256) ? zet : next;
+                Int hi((uint64_t)1);
+                if (hiBits >= 256) {
+                    hi.SetBase16("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
+                } else {
+                    hi.ShiftL(hiBits);
+                    hi.SubOne();
+                }
+                rStartHex = lo.GetBase16();
+                rEndHex   = hi.GetBase16();
+            } else {
+                rStartHex = "0000000000000000000000000000000000000000000000000000000000000001";
+                rEndHex   = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140";
+            }
+        } else {
+            rStartHex = "400000000000000000";
+            rEndHex   = "7fffffffffffffffff";
+        }
     }
     // Lowercase and ensure equal hex length
     transform(rStartHex.begin(), rStartHex.end(), rStartHex.begin(), ::tolower);
@@ -522,7 +544,7 @@ int AutoMode::run(int argc, char** argv,
     // 2. Determine prefix length (CLI > auto-detect from existing smart_history.db > sensible default)
     int prefixLen = cfg.prefixLen;
     if (prefixLen <= 0) {
-        int histLen = detect_history_prefix_len(cfg.historyFile);
+        int histLen = cfg.pureRandom ? 0 : detect_history_prefix_len(cfg.historyFile);
         if (histLen > 0 && histLen < (int)fullHexLen && histLen <= 15) {
             prefixLen = histLen;
         } else {
@@ -541,14 +563,26 @@ int AutoMode::run(int argc, char** argv,
     unsigned long long globalMax = hex_to_u64(rEndHex.substr(0, prefixLen));
 
     printf("\n==============================================================================\n");
-    printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
-    printf("==============================================================================\n");
-    printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
-    printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",
-           prefixLen, suffixLen, suffixLen * 4);
-    printf("  [*] Batch Size    : %d prefix(es)/batch | Filter Level: %d | Edge Skip: %.2f%%\n",
-           cfg.batchSize, cfg.filterLevel, cfg.edgeSkipPct);
-    printf("  [*] History DB    : %s | Resume File: %s\n", cfg.historyFile.c_str(), cfg.resumeFile.c_str());
+    if (cfg.pureRandom) {
+        printf("  Rotor-Cuda PRO - Persistent GPU Random Mode (CSPRNG Jumps)\n");
+        printf("==============================================================================\n");
+        printf("  [*] Search Range  : %s -> %s\n", rStartHex.c_str(), rEndHex.c_str());
+        printf("  [*] Random Jump   : Every %llu billion keys (CSPRNG parallel anchors)\n",
+               (unsigned long long)(rKey > 0 ? rKey : 10ULL));
+    } else {
+        printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
+        printf("==============================================================================\n");
+        printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
+        printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",
+               prefixLen, suffixLen, suffixLen * 4);
+        printf("  [*] Batch Size    : %d prefix(es)/batch | Filter Level: %d | Edge Skip: %.2f%%\n",
+               cfg.batchSize, cfg.filterLevel, cfg.edgeSkipPct);
+        printf("  [*] History DB    : %s | Resume File: %s\n", cfg.historyFile.c_str(), cfg.resumeFile.c_str());
+    }
+    if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+        printf("  [*] Addr Prefix   : First %d chars -> independent log file: %s\n",
+               cfg.addrPrefixLen, cfg.prefixOutFile.c_str());
+    }
     printf("==============================================================================\n");
 
     // Check existing found files before starting
@@ -559,7 +593,10 @@ int AutoMode::run(int argc, char** argv,
         }
     }
 
-    SmartHistoryManager history(cfg.historyFile, prefixLen, globalMin, globalMax, cfg.edgeSkipPct, cfg.filterLevel);
+    unique_ptr<SmartHistoryManager> history;
+    if (!cfg.pureRandom) {
+        history.reset(new SmartHistoryManager(cfg.historyFile, prefixLen, globalMin, globalMax, cfg.edgeSkipPct, cfg.filterLevel));
+    }
     ResumeManager resume(cfg.resumeFile);
 
     // Track current active batch and any remaining tail from a larger resume range
@@ -577,6 +614,16 @@ int AutoMode::run(int argc, char** argv,
             if (file_exists(fn)) {
                 return false;
             }
+        }
+        if (cfg.pureRandom || !history) {
+            outStartHex = rStartHex;
+            outEndHex   = rEndHex;
+            outPrefixLabel = "random";
+            outPrefixCount = 1;
+            outSkippedWeak = 0;
+            outGlobalPct = 0.0;
+            outIsResumed = false;
+            return true;
         }
 
         unsigned long long s = 0, e = 0;
@@ -606,7 +653,7 @@ int AutoMode::run(int argc, char** argv,
         }
 
         if (cnt == 0) {
-            if (!history.pick_next_batch(cfg.batchSize, s, cnt)) {
+            if (!history->pick_next_batch(cfg.batchSize, s, cnt)) {
                 return false;
             }
             e = s + (unsigned long long)cnt - 1;
@@ -623,20 +670,21 @@ int AutoMode::run(int argc, char** argv,
         outEndHex   = ePre + suffixEnd;
         outPrefixLabel = (s == e) ? sPre : (sPre + ".." + ePre);
         outPrefixCount = cnt;
-        outSkippedWeak = history.get_skipped_weak();
-        outGlobalPct = history.get_progress();
+        outSkippedWeak = history->get_skipped_weak();
+        outGlobalPct = history->get_progress();
         return true;
     };
 
     auto onBatchDone = [&](bool foundKey, double /*batchKeys*/, double /*batchSeconds*/) {
+        if (cfg.pureRandom || !history) return;
         if (!hasActiveBatch) return;
         if (foundKey) {
             resume.removeFile();
-            history.compact_save();
+            history->compact_save();
             hasActiveBatch = false;
             return;
         }
-        history.add_range(activeStart, activeEnd);
+        history->add_range(activeStart, activeEnd);
         if (hasResumeTail && activeEnd < resumeTailEnd) {
             resume.save(activeEnd + 1, resumeTailEnd);
         } else {
@@ -657,6 +705,16 @@ int AutoMode::run(int argc, char** argv,
                       rStartHex, rEndHex, should_exit);
     }
 
+    if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+        string fullAddr = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
+        if (!v->ConfigureAddressPrefix(fullAddr, cfg.addrPrefixLen, cfg.prefixOutFile)) {
+            printf("  Error: Failed to configure --prefix %d for target address %s\n",
+                   cfg.addrPrefixLen, fullAddr.c_str());
+            delete v;
+            return -1;
+        }
+    }
+
     AutoModeUIInfo uiInfo;
     if (searchMode == (int)SEARCH_MODE_SA) {
         uiInfo.targetLabel = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
@@ -670,6 +728,12 @@ int AutoMode::run(int argc, char** argv,
     uiInfo.prefixLen = prefixLen;
     uiInfo.suffixLen = suffixLen;
     uiInfo.historyFile = cfg.historyFile;
+    uiInfo.addrPrefixStr = v->GetAddrPrefixStr();
+    uiInfo.prefixOutFile = cfg.prefixOutFile;
+    uiInfo.pureRandom = cfg.pureRandom;
+    uiInfo.rKeyBillion = (rKey > 0) ? rKey : 10ULL;
+    uiInfo.randomRangeStartHex = rStartHex;
+    uiInfo.randomRangeEndHex = rEndHex;
 
     if (useGpu) {
         v->RunPersistentGPUAuto(gpuId, gridSize, should_exit, uiInfo, getNextBatch, onBatchDone);
@@ -686,6 +750,10 @@ int AutoMode::run(int argc, char** argv,
                             maxFound, rKey, nbit2, next, zet, display, sHex, eHex, should_exit)
                 : new Rotor(inputFile, compMode, searchMode, coinType, false, outputFile, useSSE,
                             maxFound, rKey, nbit2, next, zet, display, sHex, eHex, should_exit);
+            if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+                string fullAddr = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
+                cpuR->ConfigureAddressPrefix(fullAddr, cfg.addrPrefixLen, cfg.prefixOutFile);
+            }
             cpuR->Search(nbCPUThread, gpuId, gridSize, should_exit);
             delete cpuR;
             bool found = false;
@@ -696,7 +764,11 @@ int AutoMode::run(int argc, char** argv,
     }
 
     delete v;
-    history.compact_save();
-    printf("\n[*] AutoMode exited cleanly. History safely persisted.\n");
+    if (!cfg.pureRandom && history) {
+        history->compact_save();
+        printf("\n[*] AutoMode exited cleanly. History safely persisted.\n");
+    } else {
+        printf("\n[*] Random Mode exited cleanly.\n");
+    }
     return 0;
 }

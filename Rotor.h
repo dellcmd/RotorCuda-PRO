@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
 #include "SECP256k1.h"
 #include "Bloom.h"
 #include "GPU/GPUEngine.h"
@@ -43,6 +44,12 @@ struct AutoModeUIInfo {
 	int prefixLen = 9;
 	int suffixLen = 9;
 	std::string historyFile = "smart_history.db";
+	std::string addrPrefixStr;
+	std::string prefixOutFile = "Prefix.txt";
+	bool pureRandom = false;
+	uint64_t rKeyBillion = 10;
+	std::string randomRangeStartHex;
+	std::string randomRangeEndHex;
 };
 
 class Rotor
@@ -61,6 +68,9 @@ public:
 	~Rotor();
 
 	void Search(int nbThread, std::vector<int> gpuId, std::vector<int> gridSize, bool& should_exit);
+	bool ConfigureAddressPrefix(const std::string& fullAddress, int prefixChars, const std::string& prefixFile);
+	const std::string& GetAddrPrefixStr() const { return addrPrefixStr; }
+	uint64_t GetPrefixFoundCount() const { return nbPrefixFound.load(std::memory_order_relaxed); }
 	bool RunPersistentGPUAuto(
 		const std::vector<int>& gpuId,
 		const std::vector<int>& gridSize,
@@ -91,6 +101,10 @@ private:
 	void checkSingleAddressesSSE(bool compressed, Int key, int i, Point p1, Point p2, Point p3, Point p4);
 
 	void output(std::string addr, std::string pAddr, std::string pAddrHex, std::string pubKey);
+	void outputPrefix(std::string addr, std::string pAddr, std::string pAddrHex, std::string pubKey);
+	bool MatchHashPrefixCPU(const uint8_t* h20) const;
+	bool checkPrefixOnlyBTC(Int& key, int32_t incr, bool mode, std::string* matchedAddrOut = nullptr);
+	bool checkPrefixOnlyETH(Int& key, int32_t incr, std::string* matchedAddrOut = nullptr);
 	bool isAlive(TH_PARAM* p);
 
 	bool hasStarted(TH_PARAM* p);
@@ -127,6 +141,12 @@ private:
 	std::string stroka;
 	std::string outputFile;
 	std::string inputFile;
+	std::string prefixOutFile = "Prefix.txt";
+	std::string addrPrefixStr;
+	int addrPrefixLen = 0;
+	std::vector<PrefixRange> addrPrefixRanges;
+	std::atomic<uint64_t> nbPrefixFound{0};
+	std::string lastPrefixAddr;
 	uint32_t hash160Keccak[5];
 	uint32_t xpoint[8];
 	bool useSSE;

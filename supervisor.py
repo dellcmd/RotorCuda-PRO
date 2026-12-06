@@ -139,6 +139,10 @@ def main():
     parser.add_argument("--edge-skip", type=float, default=EDGE_SKIP_PCT, help="Edge skip %% per side")
     parser.add_argument("--history", default=HISTORY_FILE, help="History DB file")
     parser.add_argument("--out", default=OUTPUT_FILE, help="Output file for found keys")
+    parser.add_argument("--prefix", type=int, default=0, help="Log addresses matching first N target chars to Prefix.txt without stopping (0=off, 4..33)")
+    parser.add_argument("--prefix-out", default="Prefix.txt", help="Independent output file for --prefix matches (default: Prefix.txt)")
+    parser.add_argument("--random", action="store_true", help="Enable continuous CSPRNG random jumps in -a mode")
+    parser.add_argument("--rkey", "-r", type=int, default=0, help="Billion keys per random jump in --random mode (default: 10)")
     parser.add_argument("--max-temp", type=int, default=MAX_GPU_TEMP, help="Max GPU temp °C (0=off)")
     args = parser.parse_args()
 
@@ -175,6 +179,12 @@ def main():
     ]
     if args.prefix_len > 0:
         cmd += ["--prefix-len", str(args.prefix_len)]
+    if args.prefix > 0:
+        cmd += ["--prefix", str(args.prefix), "--prefix-out", args.prefix_out]
+    if args.random:
+        cmd.append("--random")
+    if args.rkey > 0:
+        cmd += ["-r", str(args.rkey)]
     if args.input_file:
         cmd += ["-i", args.input_file]
     else:

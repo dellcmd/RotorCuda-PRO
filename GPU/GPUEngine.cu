@@ -85,6 +85,15 @@ __global__ void compute_keys_comp_mode_sa(uint64_t* keys, uint32_t maxFound, uin
 
 }
 
+__global__ void compute_keys_comp_mode_sa_pfx(uint64_t* keys, uint32_t maxFound, uint32_t* found)
+{
+
+	int xPtr = (blockIdx.x * blockDim.x) * 8;
+	int yPtr = xPtr + 4 * blockDim.x;
+	ComputeKeysCompSEARCH_MODE_SA_PFX(keys + xPtr, keys + yPtr, maxFound, found);
+
+}
+
 // mode multiple x points
 __global__ void compute_keys_comp_mode_mx(uint32_t mode, uint8_t* bloomLookUp, int BLOOM_BITS, uint8_t BLOOM_HASHES, uint64_t* keys,
 	uint32_t maxFound, uint32_t* found)
@@ -365,6 +374,8 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 	CudaSafeCall(cudaMemcpy(inputHashORxpoint, inputHashORxpointPinned, K_SIZE * sizeof(uint32_t), cudaMemcpyHostToDevice));
 	if (this->searchMode == (int)SEARCH_MODE_SA) {
 		CudaSafeCall(cudaMemcpyToSymbol(c_targetHash, hashORxpoint, 5 * sizeof(uint32_t)));
+		uint32_t zeroPfx = 0;
+		CudaSafeCall(cudaMemcpyToSymbol(c_pfxCount, &zeroPfx, sizeof(uint32_t)));
 	}
 	CudaSafeCall(cudaFreeHost(inputHashORxpointPinned));
 	inputHashORxpointPinned = NULL;
@@ -469,6 +480,7 @@ void GPUEngine::InitGenratorTable(Secp256K1* secp)
 
 	// Kernel uses 0 bytes shared memory and ~16.5 KB local stack (subp[]); give 100% of SM SRAM to L1 cache
 	cudaFuncSetAttribute(compute_keys_comp_mode_sa, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1);
+	cudaFuncSetAttribute(compute_keys_comp_mode_sa_pfx, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1);
 }
 
 // ----------------------------------------------------------------------------
@@ -564,6 +576,27 @@ void GPUEngine::BindDevice()
 	}
 }
 
+void GPUEngine::SetPrefixRanges(const std::vector<PrefixRange>& ranges)
+{
+	if (gpuId < 0) return;
+	CudaSafeCall(cudaSetDevice(gpuId));
+	uint32_t cnt = (uint32_t)std::min<size_t>(ranges.size(), MAX_PFX_RANGES);
+	uint32_t minBuf[MAX_PFX_RANGES][5] = {{0}};
+	uint32_t maxBuf[MAX_PFX_RANGES][5] = {{0}};
+	for (uint32_t r = 0; r < cnt; ++r) {
+		for (int j = 0; j < 5; ++j) {
+			minBuf[r][j] = ranges[r].minW[j];
+			maxBuf[r][j] = ranges[r].maxW[j];
+		}
+	}
+	CudaSafeCall(cudaMemcpyToSymbol(c_pfxCount, &cnt, sizeof(uint32_t)));
+	if (cnt > 0) {
+		CudaSafeCall(cudaMemcpyToSymbol(c_pfxMin, minBuf, sizeof(minBuf)));
+		CudaSafeCall(cudaMemcpyToSymbol(c_pfxMax, maxBuf, sizeof(maxBuf)));
+	}
+	this->pfxRangeCount = (int)cnt;
+}
+
 // ----------------------------------------------------------------------------
 
 int GPUEngine::GetNbThread()
@@ -609,8 +642,13 @@ bool GPUEngine::queueKernel(int bufIdx)
 	case (int)SEARCH_MODE_SA:
 		if (coinType == COIN_BTC) {
 			if (compMode == SEARCH_COMPRESSED) {
-				compute_keys_comp_mode_sa << < nbThread / nbThreadPerGroup, nbThreadPerGroup, 0, st >> >
-					(inputKey, maxFound, outBuf);
+				if (pfxRangeCount > 0) {
+					compute_keys_comp_mode_sa_pfx << < nbThread / nbThreadPerGroup, nbThreadPerGroup, 0, st >> >
+						(inputKey, maxFound, outBuf);
+				} else {
+					compute_keys_comp_mode_sa << < nbThread / nbThreadPerGroup, nbThreadPerGroup, 0, st >> >
+						(inputKey, maxFound, outBuf);
+				}
 			} else {
 				compute_keys_mode_sa << < nbThread / nbThreadPerGroup, nbThreadPerGroup, 0, st >> >
 					(compMode, inputHashORxpoint, inputKey, maxFound, outBuf);

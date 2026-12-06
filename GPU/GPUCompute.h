@@ -210,7 +210,8 @@ __device__ __noinline__ void CheckPointSEARCH_MODE_SA(uint32_t* _h, int32_t incr
 {
 	uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
 
-	if (MatchHash(_h, hash160)) {
+	bool matched = (c_pfxCount > 0) ? _MatchHashPrefixLE(_h) : MatchHash(_h, hash160);
+	if (matched) {
 		uint32_t pos = atomicAdd(out, 1);
 		if (pos < maxFound) {
 			out[pos * ITEM_SIZE_A32 + 1] = tid;
@@ -658,6 +659,115 @@ __device__ void ComputeKeysCompSEARCH_MODE_SA(uint64_t* startx, uint64_t* starty
 		}
 
 		// Advance to next center point for next group
+		Load256(sx, subp[N]);
+		Load256(sy, subp[N - 1]);
+	}
+
+	Store256A(startx, sx);
+	Store256A(starty, sy);
+}
+
+__device__ void ComputeKeysCompSEARCH_MODE_SA_PFX(uint64_t* startx, uint64_t* starty,
+	uint32_t maxFound, uint32_t* out)
+{
+	uint64_t subp[GRP_SIZE / 2 + 1][4];
+	uint64_t sx[4], sy[4], pyn[4];
+	uint64_t px[4], py[4], dy[4], _s[4], _p2[4];
+	uint64_t inv[4], d[4];
+	uint64_t inverse[5];
+	uint32_t matchH[5];
+
+	Load256A(sx, startx);
+	Load256A(sy, starty);
+
+	const int N = GRP_SIZE / 2;
+
+#pragma unroll 1
+	for (int grp = 0; grp < GROUPS_PER_STEP; grp++) {
+		const int32_t base_incr = grp * GRP_SIZE;
+
+		ModSub256(px, GEN_GX(0), sx);
+		Load256(subp[0], px);
+#pragma unroll 1
+		for (int i = 1; i < N; i++) {
+			ModSub256(d, GEN_GX(i), sx);
+			_ModMult(px, px, d);
+			Load256(subp[i], px);
+		}
+		ModSub256(d, GEN_2GNX, sx);
+		_ModMult(inverse, px, d);
+
+		inverse[4] = 0;
+		_ModInv(inverse);
+
+		if (_CheckHash160CompSA_Pfx(sx, (uint8_t)(sy[0] & 1), matchH))
+			ReportMatchSA(matchH, base_incr + N, maxFound, out);
+
+		ModNeg256(pyn, sy);
+
+		_ModMult(inv, subp[N - 1], inverse);
+		ModSub256(d, GEN_2GNX, sx);
+		_ModMult(inverse, d);
+
+		ModSub256(dy, GEN_2GNY, sy);
+		_ModMult(_s, dy, inv);
+		_ModSqr(_p2, _s);
+		ModSub256(px, _p2, sx);
+		ModSub256(px, GEN_2GNX);
+		ModSub256(py, GEN_2GNX, px);
+		_ModMult(py, _s);
+		ModSub256(py, GEN_2GNY);
+		Load256(subp[N], px);
+		Load256(subp[N - 1], py);
+
+		_ModMult(inv, subp[N - 2], inverse);
+		ModSub256(d, GEN_GX(N - 1), sx);
+		_ModMult(inverse, d);
+
+		ModSub256(dy, pyn, GEN_GY(N - 1));
+		_ModMult(_s, dy, inv);
+		_ModSqr(_p2, _s);
+		ModSub256(px, _p2, sx);
+		ModSub256(px, GEN_GX(N - 1));
+		ModSub256(py, px, GEN_GX(N - 1));
+		_ModMult(py, _s);
+		ModSub256(py, GEN_GY(N - 1), py);
+		if (_CheckHash160CompSA_Pfx(px, (uint8_t)(py[0] & 1), matchH))
+			ReportMatchSA(matchH, base_incr, maxFound, out);
+
+#pragma unroll 1
+		for (int i = N - 2; i >= 0; i--) {
+			if (i > 0) {
+				_ModMult(inv, subp[i - 1], inverse);
+				ModSub256(d, GEN_GX(i), sx);
+				_ModMult(inverse, d);
+			} else {
+				Load256(inv, inverse);
+			}
+
+			ModSub256(dy, GEN_GY(i), sy);
+			_ModMult(_s, dy, inv);
+			_ModSqr(_p2, _s);
+			ModSub256(px, _p2, sx);
+			ModSub256(px, GEN_GX(i));
+			ModSub256(py, GEN_GX(i), px);
+			_ModMult(py, _s);
+			ModSub256(py, GEN_GY(i));
+			if (_CheckHash160CompSA_Pfx(px, (uint8_t)(py[0] & 1), matchH))
+				ReportMatchSA(matchH, base_incr + N + (i + 1), maxFound, out);
+
+			ModSub256(dy, pyn, GEN_GY(i));
+			_ModMult(_s, dy, inv);
+			_ModSqr(_p2, _s);
+			ModSub256(px, _p2, sx);
+			ModSub256(px, GEN_GX(i));
+			ModSub256(py, px, GEN_GX(i));
+			_ModMult(py, _s);
+			ModSub256(py, GEN_GY(i), py);
+			if (_CheckHash160CompSA_Pfx(px, (uint8_t)(py[0] & 1), matchH))
+				ReportMatchSA(matchH, base_incr + N - (i + 1), maxFound, out);
+		}
+
 		Load256(sx, subp[N]);
 		Load256(sy, subp[N - 1]);
 	}
@@ -1204,7 +1314,8 @@ __device__ __noinline__ void CheckPointSEARCH_MODE_SA(uint32_t* _h, int32_t incr
 {
 	uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
 
-	if (MatchHash(_h, hash)) {
+	bool matched = (c_pfxCount > 0) ? _MatchHashPrefixLE(_h) : MatchHash(_h, hash);
+	if (matched) {
 		uint32_t pos = atomicAdd(out, 1);
 		if (pos < maxFound) {
 			out[pos * ITEM_SIZE_A32 + 1] = tid;

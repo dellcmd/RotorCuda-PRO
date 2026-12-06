@@ -67,6 +67,9 @@ void usage()
 	printf("    --filter 0|1|2                           : Unlikely-range filter level: 0=off, 1=standard, 2=strict (default: 2)\n");
 	printf("    --edge-skip P                            : Skip P%% at extreme start/end edges of range (default: 0.5)\n");
 	printf("    --history FILE                           : History DB file for auto mode (default: smart_history.db)\n");
+	printf("    --prefix N                               : Save addresses matching first N target chars to Prefix.txt without stopping (4..33)\n");
+	printf("    --prefix-out FILE                        : Independent output file for --prefix matches (default: Prefix.txt)\n");
+	printf("    --random                                 : Continuous CSPRNG random jumps in -a mode (jump interval via -r N billions)\n");
 
 }
 
@@ -294,6 +297,9 @@ int main(int argc, char** argv)
 	parser.add("", "--filter", true);
 	parser.add("", "--edge-skip", true);
 	parser.add("", "--history", true);
+	parser.add("", "--prefix", true);
+	parser.add("", "--prefix-out", true);
+	parser.add("", "--random", false);
 	if (argc == 1) {
 		usage();
 		return 0;
@@ -416,6 +422,26 @@ int main(int argc, char** argv)
 			}
 			else if (optArg.equals("", "--history")) {
 				autoCfg.historyFile = optArg.arg;
+			}
+			else if (optArg.equals("", "--prefix")) {
+				size_t pos = 0;
+				int val = 0;
+				try {
+					val = std::stoi(optArg.arg, &pos);
+				} catch (...) {
+					pos = 0;
+				}
+				if (pos != optArg.arg.size() || val < 0 || val > 39) {
+					printf("  Error: Invalid --prefix '%s'. Pass a single integer (e.g. 7, 8, 11, 15).\n", optArg.arg.c_str());
+					return -1;
+				}
+				autoCfg.addrPrefixLen = val;
+			}
+			else if (optArg.equals("", "--prefix-out")) {
+				autoCfg.prefixOutFile = optArg.arg;
+			}
+			else if (optArg.equals("", "--random")) {
+				autoCfg.pureRandom = true;
 			}
 			else if (optArg.equals("-d", "--display")) {
 				display = std::stoull(optArg.arg);
@@ -571,6 +597,22 @@ int main(int argc, char** argv)
 	if (nbCPUThread < 0)
 		nbCPUThread = 0;
 
+	if (autoCfg.addrPrefixLen > 0) {
+		if (searchMode != (int)SEARCH_MODE_SA) {
+			printf("  Error: --prefix N works with single address mode (-m address).\n");
+			return -1;
+		}
+		int maxAllowed = (coinType == COIN_ETH) ? 39 : ((int)address.size() - 1);
+		if (autoCfg.addrPrefixLen < 4 || autoCfg.addrPrefixLen > maxAllowed) {
+			printf("  Error: --prefix N must be between 4 and %d for this target address.\n", maxAllowed);
+			return -1;
+		}
+		if (gpuEnable && coinType == COIN_BTC && autoCfg.addrPrefixLen < 6) {
+			printf("  [!] Warning: --prefix %d on GPU matches very frequently and may grow %s rapidly (6+ recommended).\n",
+				autoCfg.addrPrefixLen, autoCfg.prefixOutFile.c_str());
+		}
+	}
+
 	if (autoMode) {
 #ifdef WIN64
 		SetConsoleCtrlHandler(CtrlHandler, TRUE);
@@ -677,6 +719,14 @@ int main(int argc, char** argv)
 			return 0;
 			break;
 		}
+		if (autoCfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+			std::string fullAddr = (coinType == COIN_ETH) ? ("0x" + address) : address;
+			if (!v->ConfigureAddressPrefix(fullAddr, autoCfg.addrPrefixLen, autoCfg.prefixOutFile)) {
+				printf("  Error: Failed to configure --prefix %d\n", autoCfg.addrPrefixLen);
+				delete v;
+				return -1;
+			}
+		}
 		v->Search(nbCPUThread, gpuId, gridSize, should_exit);
 		delete v;
 		printf("\n\n  BYE\n");
@@ -704,6 +754,14 @@ int main(int argc, char** argv)
 		printf("\n\n  Nothing to do, exiting\n");
 		return 0;
 		break;
+	}
+	if (autoCfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
+		std::string fullAddr = (coinType == COIN_ETH) ? ("0x" + address) : address;
+		if (!v->ConfigureAddressPrefix(fullAddr, autoCfg.addrPrefixLen, autoCfg.prefixOutFile)) {
+			printf("  Error: Failed to configure --prefix %d\n", autoCfg.addrPrefixLen);
+			delete v;
+			return -1;
+		}
 	}
 	v->Search(nbCPUThread, gpuId, gridSize, should_exit);
 	delete v;

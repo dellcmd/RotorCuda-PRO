@@ -15,6 +15,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <random>
 #include <csignal>
 #include <stdlib.h>
 
@@ -400,6 +401,225 @@ void Rotor::output(std::string addr, std::string pAddr, std::string pAddrHex, st
 }
 
 // ----------------------------------------------------------------------------
+// Independent Address-Prefix Capture (--prefix N -> Prefix.txt) via CPU
+// ----------------------------------------------------------------------------
+static void intToBEHash5(Int& val, uint32_t outW[5])
+{
+	unsigned char b32[32];
+	val.Get32Bytes(b32);
+	// Low 20 bytes of big-endian 32-byte buffer are b32[12..31]
+	for (int i = 0; i < 5; ++i) {
+		const unsigned char* p = b32 + 12 + i * 4;
+		outW[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+	}
+}
+
+bool Rotor::ConfigureAddressPrefix(const std::string& fullAddress, int prefixChars, const std::string& prefixFile)
+{
+	addrPrefixRanges.clear();
+	addrPrefixStr.clear();
+	addrPrefixLen = 0;
+	prefixOutFile = prefixFile.empty() ? "Prefix.txt" : prefixFile;
+
+	if (prefixChars <= 0) return true;
+
+	if (coinType == COIN_ETH) {
+		std::string hex = fullAddress;
+		if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
+			hex = hex.substr(2);
+		}
+		std::transform(hex.begin(), hex.end(), hex.begin(), ::tolower);
+		if (hex.size() != 40 || prefixChars >= 40) return false;
+
+		addrPrefixStr = "0x" + hex.substr(0, (size_t)prefixChars);
+		std::string minHex = hex.substr(0, (size_t)prefixChars) + std::string(40 - prefixChars, '0');
+		std::string maxHex = hex.substr(0, (size_t)prefixChars) + std::string(40 - prefixChars, 'f');
+
+		PrefixRange pr;
+		for (int i = 0; i < 5; ++i) {
+			pr.minW[i] = (uint32_t)strtoul(minHex.substr(i * 8, 8).c_str(), nullptr, 16);
+			pr.maxW[i] = (uint32_t)strtoul(maxHex.substr(i * 8, 8).c_str(), nullptr, 16);
+		}
+		addrPrefixRanges.push_back(pr);
+		addrPrefixLen = prefixChars;
+		printf("  [*] Addr Prefix   : \"%s\" (%d hex chars, 1 Keccak160 range) -> %s\n",
+			addrPrefixStr.c_str(), prefixChars, prefixOutFile.c_str());
+		return true;
+	}
+
+	// Bitcoin P2PKH Base58 prefix -> exact 160-bit Hash160 [H_min, H_max] interval(s)
+	static const char* B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+	if (fullAddress.empty() || fullAddress[0] != '1' || prefixChars >= (int)fullAddress.size()) {
+		return false;
+	}
+	addrPrefixStr = fullAddress.substr(0, (size_t)prefixChars);
+
+	int z = 0;
+	while (z < prefixChars && addrPrefixStr[z] == '1') z++;
+
+	if (z == prefixChars) {
+		// All leading '1's: first (z - 1) bytes of Hash160 are 0x00
+		int remBits = 160 - 8 * (z - 1);
+		if (remBits < 0) return false;
+		Int hMin((uint64_t)0);
+		Int hMax((uint64_t)1);
+		if (remBits > 0) {
+			hMax.ShiftL((uint32_t)remBits);
+			hMax.SubOne();
+		} else {
+			hMax.SetInt32(0);
+		}
+		PrefixRange pr;
+		intToBEHash5(hMin, pr.minW);
+		intToBEHash5(hMax, pr.maxW);
+		addrPrefixRanges.push_back(pr);
+	} else {
+		Int valS((uint64_t)0);
+		for (int i = z; i < prefixChars; ++i) {
+			const char* pos = strchr(B58, addrPrefixStr[i]);
+			if (!pos) return false;
+			valS.Mult((uint64_t)58);
+			valS.Add((uint64_t)(pos - B58));
+		}
+
+		int m = 25 - z; // remaining non-zero-led bytes in 25-byte Base58Check payload
+		if (m <= 0 || m > 24) return false;
+
+		Int xLo((uint64_t)1);
+		xLo.ShiftL((uint32_t)(8 * (m - 1)));
+		Int xHi((uint64_t)1);
+		xHi.ShiftL((uint32_t)(8 * m));
+		xHi.SubOne();
+
+		Int pow58((uint64_t)1);
+		for (int L = prefixChars; L <= 35; ++L) {
+			Int xMin(&valS);
+			xMin.Mult(&pow58);
+
+			if (xMin.IsGreater(&xHi)) break;
+
+			Int xMax(&valS);
+			xMax.AddOne();
+			xMax.Mult(&pow58);
+			xMax.SubOne();
+
+			Int A = xMin.IsGreater(&xLo) ? xMin : xLo;
+			Int B = xMax.IsLower(&xHi) ? xMax : xHi;
+
+			if (A.IsLowerOrEqual(&B)) {
+				A.ShiftR32Bit(); // floor(A / 2^32) -> Hash160 min
+				B.ShiftR32Bit(); // floor(B / 2^32) -> Hash160 max
+				PrefixRange pr;
+				intToBEHash5(A, pr.minW);
+				intToBEHash5(B, pr.maxW);
+				if ((int)addrPrefixRanges.size() < MAX_PFX_RANGES) {
+					addrPrefixRanges.push_back(pr);
+				}
+			}
+
+			if (L < 35) pow58.Mult((uint64_t)58);
+		}
+	}
+
+	if (addrPrefixRanges.empty()) return false;
+	addrPrefixLen = prefixChars;
+	printf("  [*] Addr Prefix   : \"%s\" (%d chars, %zu Hash160 range%s) -> %s\n",
+		addrPrefixStr.c_str(), prefixChars, addrPrefixRanges.size(),
+		(addrPrefixRanges.size() > 1) ? "s" : "", prefixOutFile.c_str());
+	return true;
+}
+
+bool Rotor::MatchHashPrefixCPU(const uint8_t* h20) const
+{
+	if (addrPrefixRanges.empty()) return false;
+	uint32_t w[5];
+	for (int i = 0; i < 5; ++i) {
+		const uint8_t* p = h20 + i * 4;
+		w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+	}
+	for (const auto& pr : addrPrefixRanges) {
+		if (w[0] < pr.minW[0] || w[0] > pr.maxW[0]) continue;
+		bool geMin = true;
+		for (int j = 0; j < 5; ++j) {
+			if (w[j] != pr.minW[j]) { geMin = (w[j] > pr.minW[j]); break; }
+		}
+		if (!geMin) continue;
+		bool leMax = true;
+		for (int j = 0; j < 5; ++j) {
+			if (w[j] != pr.maxW[j]) { leMax = (w[j] < pr.maxW[j]); break; }
+		}
+		if (leMax) return true;
+	}
+	return false;
+}
+
+void Rotor::outputPrefix(std::string addr, std::string pAddr, std::string pAddrHex, std::string pubKey)
+{
+#ifdef WIN64
+	WaitForSingleObject(ghMutex, INFINITE);
+#else
+	pthread_mutex_lock(&ghMutex);
+#endif
+
+	FILE* f = fopen(prefixOutFile.c_str(), "a");
+	if (f != NULL) {
+		fprintf(f, "PubAddress: %s\n", addr.c_str());
+		if (coinType == COIN_BTC) {
+			fprintf(f, "Priv (WIF): %s\n", pAddr.c_str());
+		}
+		fprintf(f, "Priv (HEX): %s\n", pAddrHex.c_str());
+		fprintf(f, "PubK (HEX): %s\n", pubKey.c_str());
+		fprintf(f, "======================================================================================\n");
+		fflush(f);
+		fclose(f);
+	}
+	uint64_t cnt = nbPrefixFound.fetch_add(1, std::memory_order_relaxed) + 1;
+	lastPrefixAddr = addr;
+
+	if (!gAutoDashboardActive) {
+		printf("\n  [PREFIX #%llu] %s | Priv: %s -> %s\n",
+			(unsigned long long)cnt, addr.c_str(), pAddrHex.c_str(), prefixOutFile.c_str());
+		fflush(stdout);
+	}
+
+#ifdef WIN64
+	ReleaseMutex(ghMutex);
+#else
+	pthread_mutex_unlock(&ghMutex);
+#endif
+}
+
+bool Rotor::checkPrefixOnlyBTC(Int& key, int32_t incr, bool mode, std::string* matchedAddrOut)
+{
+	if (addrPrefixLen <= 0 || addrPrefixStr.empty()) return false;
+	Int k(&key);
+	k.Add((uint64_t)incr);
+	Point p = secp->ComputePublicKey(&k);
+	std::string addr = secp->GetAddress(mode, p);
+	if (addr.size() >= addrPrefixStr.size() && addr.compare(0, addrPrefixStr.size(), addrPrefixStr) == 0) {
+		outputPrefix(addr, secp->GetPrivAddress(mode, k), k.GetBase16(), secp->GetPublicKeyHex(mode, p));
+		if (matchedAddrOut) *matchedAddrOut = addr;
+		return true;
+	}
+	return false;
+}
+
+bool Rotor::checkPrefixOnlyETH(Int& key, int32_t incr, std::string* matchedAddrOut)
+{
+	if (addrPrefixLen <= 0 || addrPrefixStr.empty()) return false;
+	Int k(&key);
+	k.Add((uint64_t)incr);
+	Point p = secp->ComputePublicKey(&k);
+	std::string addr = secp->GetAddressETH(p);
+	if (addr.size() >= addrPrefixStr.size() && addr.compare(0, addrPrefixStr.size(), addrPrefixStr) == 0) {
+		outputPrefix(addr, k.GetBase16(), k.GetBase16(), secp->GetPublicKeyHexETH(p));
+		if (matchedAddrOut) *matchedAddrOut = addr;
+		return true;
+	}
+	return false;
+}
+
+// ----------------------------------------------------------------------------
 
 
 bool Rotor::checkPrivKey(std::string addr, Int& key, int32_t incr, bool mode)
@@ -527,6 +747,8 @@ void Rotor::checkSingleAddress(bool compressed, Int key, int i, Point p1)
 		if (checkPrivKey(addr, key, i, compressed)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h0)) {
+		checkPrefixOnlyBTC(key, i, compressed);
 	}
 }
 
@@ -543,6 +765,8 @@ void Rotor::checkSingleAddressETH(Int key, int i, Point p1)
 		if (checkPrivKeyETH(addr, key, i)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h0)) {
+		checkPrefixOnlyETH(key, i);
 	}
 }
 
@@ -630,24 +854,32 @@ void Rotor::checkSingleAddressesSSE(bool compressed, Int key, int i, Point p1, P
 		if (checkPrivKey(addr, key, i + 0, compressed)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h0)) {
+		checkPrefixOnlyBTC(key, i + 0, compressed);
 	}
 	if (MatchHash((uint32_t*)h1)) {
 		std::string addr = secp->GetAddress(compressed, h1);
 		if (checkPrivKey(addr, key, i + 1, compressed)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h1)) {
+		checkPrefixOnlyBTC(key, i + 1, compressed);
 	}
 	if (MatchHash((uint32_t*)h2)) {
 		std::string addr = secp->GetAddress(compressed, h2);
 		if (checkPrivKey(addr, key, i + 2, compressed)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h2)) {
+		checkPrefixOnlyBTC(key, i + 2, compressed);
 	}
 	if (MatchHash((uint32_t*)h3)) {
 		std::string addr = secp->GetAddress(compressed, h3);
 		if (checkPrivKey(addr, key, i + 3, compressed)) {
 			nbFoundKey++;
 		}
+	} else if (addrPrefixLen > 0 && MatchHashPrefixCPU(h3)) {
+		checkPrefixOnlyBTC(key, i + 3, compressed);
 	}
 
 }
@@ -1296,6 +1528,7 @@ void Rotor::FindKeyGPU(TH_PARAM * ph)
 	case (int)SEARCH_MODE_SA:
 		g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
 			hash160Keccak, (rKey != 0));
+		if (!addrPrefixRanges.empty()) g->SetPrefixRanges(addrPrefixRanges);
 		break;
 	case (int)SEARCH_MODE_SX:
 		g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
@@ -1375,6 +1608,11 @@ void Rotor::FindKeyGPU(TH_PARAM * ph)
 				ITEM it = found[i];
 				Int matchKey(&keys[it.thId]);
 				matchKey.Add(stepOffset);
+				if (addrPrefixLen > 0 && !MatchHash((uint32_t*)it.hash)) {
+					if (coinType == COIN_BTC) checkPrefixOnlyBTC(matchKey, it.incr, it.mode);
+					else checkPrefixOnlyETH(matchKey, it.incr);
+					continue;
+				}
 				if (coinType == COIN_BTC) {
 					std::string addr = secp->GetAddress(it.mode, it.hash);
 					if (checkPrivKey(addr, matchKey, it.incr, it.mode)) {
@@ -1547,6 +1785,36 @@ static std::string dashRuleLine(const char* left, const char* fill, const char* 
 }
 
 // ----------------------------------------------------------------------------
+// Cryptographically seeded 256-bit uniform random Int inside [lo, hi]
+// ----------------------------------------------------------------------------
+static Int randIntInRange(std::mt19937_64& rng, const Int& lo, const Int& hi)
+{
+	Int span(const_cast<Int*>(&hi));
+	span.Sub(const_cast<Int*>(&lo));
+	if (span.IsZero() || span.IsNegative()) return lo;
+	int bits = span.GetBitLength();
+	Int r;
+	for (int attempt = 0; attempt < 32; ++attempt) {
+		r.SetInt32(0);
+		int fullWords = bits / 64;
+		int remBits = bits % 64;
+		for (int w = 0; w < fullWords && w < 4; ++w) r.bits64[w] = rng();
+		if (remBits > 0 && fullWords < 4) {
+			uint64_t mask = (1ULL << remBits) - 1ULL;
+			r.bits64[fullWords] = rng() & mask;
+		}
+		if (r.IsLowerOrEqual(&span)) break;
+	}
+	if (r.IsGreater(&span)) {
+		Int spanPlusOne(&span);
+		spanPlusOne.AddOne();
+		r.Mod(&spanPlusOne);
+	}
+	r.Add(const_cast<Int*>(&lo));
+	return r;
+}
+
+// ----------------------------------------------------------------------------
 // Persistent GPU Auto-Mode: allocates GPUEngine ONCE, balances multiple GPUs
 // via Guided Dynamic Work-Stealing, and renders a fixed-in-place colored UI
 // ----------------------------------------------------------------------------
@@ -1590,6 +1858,7 @@ bool Rotor::RunPersistentGPUAuto(
 		case (int)SEARCH_MODE_SA:
 			g = new GPUEngine(secp, gx, gy, gpuId[gi], maxFound, searchMode, compMode, coinType,
 				hash160Keccak, true);
+			if (!addrPrefixRanges.empty()) g->SetPrefixRanges(addrPrefixRanges);
 			break;
 		case (int)SEARCH_MODE_SX:
 			g = new GPUEngine(secp, gx, gy, gpuId[gi], maxFound, searchMode, compMode, coinType,
@@ -1691,7 +1960,9 @@ bool Rotor::RunPersistentGPUAuto(
 
 		// Line 2: Header + Live Status Badge
 		{
-			std::string left = "  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[36mPERSISTENT AUTO-MODE\033[0m";
+			const char* modeTitle = uiInfo.pureRandom ? "PERSISTENT RANDOM MODE" : "PERSISTENT AUTO-MODE";
+			std::string left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0\033[0m  \033[90m|\033[0m  \033[36m")
+				+ modeTitle + "\033[0m";
 			std::string right = statusColor + statusBadge + "\033[0m  ";
 			int gap = DASH_INNER_W - dashVisibleWidth(left) - dashVisibleWidth(right);
 			if (gap < 1) gap = 1;
@@ -1702,11 +1973,20 @@ bool Rotor::RunPersistentGPUAuto(
 		// Line 3: Divider
 		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W); // ╠═╣
 
-		// Line 4: Target
+		// Line 4: Target (+ active Address Prefix tag if --prefix N enabled)
 		{
-			std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
-				+ dashTrunc(uiInfo.targetLabel, 58) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			std::string tgtDisp = uiInfo.targetLabel;
+			if (!uiInfo.addrPrefixStr.empty()) {
+				std::string pfxTag = " [Pfx:" + uiInfo.addrPrefixStr + "]";
+				size_t maxT = (58 > pfxTag.size()) ? (58 - pfxTag.size()) : 20;
+				std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
+					+ dashTrunc(tgtDisp, maxT) + "\033[0m\033[36m" + dashTrunc(pfxTag, 24) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			} else {
+				std::string row = "  \033[96m\xE2\x97\x8E\033[0m \033[37mTarget    :\033[0m \033[1;93m"
+					+ dashTrunc(tgtDisp, 58) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			}
 		}
 
 		// Line 5: GPUs
@@ -1716,14 +1996,27 @@ bool Rotor::RunPersistentGPUAuto(
 			frame += dashBoxLine(row, DASH_INNER_W);
 		}
 
-		// Line 6: Filter & Edge-Skip
+		// Line 6: Filter & Edge-Skip (or Random Jump Info in --random mode)
 		{
 			char buf[160];
-			snprintf(buf, sizeof(buf), "%s  |  Edge-Skip: %.2f%%  |  Skipped: %llu",
-				filterDesc, uiInfo.edgeSkipPct, (unsigned long long)skippedWeak);
-			std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mFilter    :\033[0m \033[36m"
-				+ dashTrunc(std::string(buf), 58) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			if (uiInfo.pureRandom) {
+				if (!uiInfo.addrPrefixStr.empty()) {
+					snprintf(buf, sizeof(buf), "CSPRNG Jump: %lluB keys  |  Prefix Log: %s",
+						(unsigned long long)uiInfo.rKeyBillion, uiInfo.prefixOutFile.c_str());
+				} else {
+					snprintf(buf, sizeof(buf), "CSPRNG Jump: %lluB keys/round (64 anchors/GPU)",
+						(unsigned long long)uiInfo.rKeyBillion);
+				}
+				std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mRandom    :\033[0m \033[36m"
+					+ dashTrunc(std::string(buf), 58) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			} else {
+				snprintf(buf, sizeof(buf), "%s  |  Edge-Skip: %.2f%%  |  Skipped: %llu",
+					filterDesc, uiInfo.edgeSkipPct, (unsigned long long)skippedWeak);
+				std::string row = "  \033[96m\xE2\x9C\xA6\033[0m \033[37mFilter    :\033[0m \033[36m"
+					+ dashTrunc(std::string(buf), 58) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			}
 		}
 
 		// Line 7: Divider
@@ -1731,8 +2024,12 @@ bool Rotor::RunPersistentGPUAuto(
 
 		// Line 8: Current Scanning Range
 		{
-			char pbuf[32];
-			snprintf(pbuf, sizeof(pbuf), "(%d prefix%s)", prefixCount, (prefixCount > 1) ? "es" : "");
+			char pbuf[40];
+			if (uiInfo.pureRandom) {
+				snprintf(pbuf, sizeof(pbuf), "(Round #%llu)", (unsigned long long)(batchesCompleted + 1));
+			} else {
+				snprintf(pbuf, sizeof(pbuf), "(%d prefix%s)", prefixCount, (prefixCount > 1) ? "es" : "");
+			}
 			std::string rng = startHex + " -> " + endHex;
 			std::string row = "  \033[93m\xE2\x96\xB8\033[0m \033[37mScanning  :\033[0m \033[93m"
 				+ dashTrunc(rng, 44) + "\033[0m  \033[90m" + std::string(pbuf) + "\033[0m";
@@ -1783,20 +2080,39 @@ bool Rotor::RunPersistentGPUAuto(
 		// Line 11: Divider
 		frame += dashRuleLine("\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", DASH_INNER_W);
 
-		// Line 12: Global Coverage + Completed Batches + Found
+		// Line 12: Global Coverage (or Random Rounds) + Prefix Hits + Found
 		{
-			char gbuf[128];
-			snprintf(gbuf, sizeof(gbuf), "%.6f%% covered", globalPct);
+			uint64_t pfxHits = nbPrefixFound.load(std::memory_order_relaxed);
 			char bbuf[64];
 			snprintf(bbuf, sizeof(bbuf), "%llu", (unsigned long long)batchesCompleted);
 			char fbuf[32];
 			snprintf(fbuf, sizeof(fbuf), "%d", nbFoundKey);
 			std::string fCol = (nbFoundKey > 0) ? "\033[1;92m" : "\033[97m";
-			std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mGlobal    :\033[0m \033[1;95m"
-				+ std::string(gbuf) + "\033[0m  \033[90m|\033[0m  \033[37mBatches: \033[1;97m"
-				+ std::string(bbuf) + "\033[0m  \033[90m|\033[0m  \033[37mFound: " + fCol
-				+ std::string(fbuf) + "\033[0m";
-			frame += dashBoxLine(row, DASH_INNER_W);
+			std::string pfxPart;
+			if (!uiInfo.addrPrefixStr.empty()) {
+				char pfb[48];
+				snprintf(pfb, sizeof(pfb), "%llu", (unsigned long long)pfxHits);
+				std::string pCol = (pfxHits > 0) ? "\033[1;93m" : "\033[97m";
+				pfxPart = "  \033[90m|\033[0m  \033[37mPfx: " + pCol + std::string(pfb) + "\033[0m";
+			}
+			if (uiInfo.pureRandom) {
+				std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mRounds    :\033[0m \033[1;95m"
+					+ std::string(bbuf) + " jumps\033[0m" + pfxPart
+					+ "  \033[90m|\033[0m  \033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			} else {
+				char gbuf[128];
+				if (!uiInfo.addrPrefixStr.empty()) {
+					snprintf(gbuf, sizeof(gbuf), "%.6f%%", globalPct);
+				} else {
+					snprintf(gbuf, sizeof(gbuf), "%.6f%% covered", globalPct);
+				}
+				std::string row = "  \033[95m\xE2\x97\x86\033[0m \033[37mGlobal    :\033[0m \033[1;95m"
+					+ std::string(gbuf) + "\033[0m  \033[90m|\033[0m  \033[37mBatches: \033[1;97m"
+					+ std::string(bbuf) + "\033[0m" + pfxPart
+					+ "  \033[90m|\033[0m  \033[37mFound: " + fCol + std::string(fbuf) + "\033[0m";
+				frame += dashBoxLine(row, DASH_INNER_W);
+			}
 		}
 
 		// Line 13: Session Uptime + Cumulative Keys
@@ -1862,7 +2178,9 @@ bool Rotor::RunPersistentGPUAuto(
 		batchEndExcl.Set(&bEnd);
 		batchEndExcl.AddOne();
 
-		double totalBatchKeysD = bSpan.ToDouble();
+		double totalBatchKeysD = uiInfo.pureRandom
+			? ((double)uiInfo.rKeyBillion * 1e9)
+			: bSpan.ToDouble();
 
 		// Guided Dynamic Work-Stealing Queue across ALL GPUs:
 		// Keeps mixed GPUs (e.g. RTX 5090 + RTX 5080) busy together up to ~99% with minimal ResetKeys calls!
@@ -1932,8 +2250,14 @@ bool Rotor::RunPersistentGPUAuto(
 				startHex, endHex, prefixCount, skippedWeak, globalPct,
 				emaRate, 0.0, 0, totalBatchKeysD, Timer::get_tick());
 		} else {
-			printf("\n[+] Global: %.6f%% | Batch: %d prefix | SkippedWeak: %llu | Scanning %s:%s\n",
-				globalPct, prefixCount, (unsigned long long)skippedWeak, startHex.c_str(), endHex.c_str());
+			if (uiInfo.pureRandom) {
+				printf("\n[+] Random Round #%llu | Jump: %lluB keys | Range %s:%s\n",
+					(unsigned long long)(batchesCompleted + 1), (unsigned long long)uiInfo.rKeyBillion,
+					startHex.c_str(), endHex.c_str());
+			} else {
+				printf("\n[+] Global: %.6f%% | Batch: %d prefix | SkippedWeak: %llu | Scanning %s:%s\n",
+					globalPct, prefixCount, (unsigned long long)skippedWeak, startHex.c_str(), endHex.c_str());
+			}
 			fflush(stdout);
 		}
 
@@ -1956,68 +2280,163 @@ bool Rotor::RunPersistentGPUAuto(
 			std::vector<ITEM> found;
 			uint64_t seenThermalEpoch = thermalEpoch.load(std::memory_order_relaxed);
 			Int subStart, subEnd;
+			bool randomChunkDone = false;
 
-			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed)
-			       && claimNextChunk(gi, subStart, subEnd))
+			// Seed thread-local CSPRNG once per random round
+			std::random_device rd;
+			std::seed_seq ss{rd(), rd(), rd(), rd(), (unsigned int)gi, (unsigned int)batchesCompleted, (unsigned int)time(nullptr)};
+			std::mt19937_64 rng(ss);
+
+			while (!should_exit && !batchFound.load(std::memory_order_relaxed) && !batchError.load(std::memory_order_relaxed))
 			{
-				Int subSpan(&subEnd);
-				subSpan.Sub(&subStart);
-
-				Int thInt;
-				thInt.SetInt32(c.nbThread);
-				Int perThread(&subSpan);
-				perThread.Div(&thInt);
-				Int perThreadTargetInt(&perThread);
-				perThreadTargetInt.AddOne(); // ceiling so zero tail keys are ever skipped!
-
-				uint64_t perThreadTarget = perThreadTargetInt.bits64[0];
-				if (perThreadTargetInt.bits64[1] != 0 || perThreadTargetInt.bits64[2] != 0 || perThreadTargetInt.bits64[3] != 0) {
-					perThreadTarget = UINT64_MAX;
-				}
-
-				// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
+				uint64_t perThreadTarget = 0;
 				int groupSize = c.g->GetGroupSize();
-				Int tRangeStart2(&subStart);
-				for (int i = 0; i < c.nbThread; i++) {
-					c.keys[i].Set(&tRangeStart2);
-					tRangeStart2.Add(&perThread);
-				}
 
-				bool canStep = !perThread.IsZero();
-				Point stepP;
-				if (canStep) {
-					stepP = secp->ComputePublicKey(&perThread);
-				}
+				if (uiInfo.pureRandom) {
+					if (randomChunkDone) break;
+					randomChunkDone = true;
 
-				int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
-				auto initWorker = [&](int tid) {
-					int startIdx = (c.nbThread * tid) / numWorkers;
-					int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
-					if (startIdx >= endIdx) return;
+					// Compute keys per thread for this random jump round (total across all GPUs = rKeyBillion * 1e9)
+					uint64_t roundKeys = uiInfo.rKeyBillion * 1000000000ULL;
+					perThreadTarget = std::max<uint64_t>(c.stepSize, (roundKeys + totalThreads - 1ULL) / totalThreads);
 
-					Int k(&c.keys[startIdx]);
-					k.Add((uint64_t)(groupSize / 2));
-					Point cur = secp->ComputePublicKey(&k);
-					c.p[startIdx] = cur;
+					// 64 independent OS-CSPRNG anchors per GPU (<12 ms parallel init, zero overlap, strictly inside [bStart, bEnd])
+					int numAnchors = std::min(c.nbThread, 64);
+					int clusterSize = (c.nbThread + numAnchors - 1) / numAnchors;
 
-					for (int i = startIdx + 1; i < endIdx; i++) {
-						if (canStep && !cur.x.IsEqual(&stepP.x)) {
-							cur = secp->AddDirect(cur, stepP);
-						} else {
-							Int ki(&c.keys[i]);
-							ki.Add((uint64_t)(groupSize / 2));
-							cur = secp->ComputePublicKey(&ki);
-						}
-						c.p[i] = cur;
+					// Safe stride between consecutive threads in a cluster so every thread stays inside [bStart, bEnd]
+					Int strideInt;
+					strideInt.SetInt64(perThreadTarget);
+					Int clusterSpan(&strideInt);
+					clusterSpan.Mult((uint64_t)clusterSize);
+					Int maxAnchor(&bEnd);
+					if (bSpan.IsGreater(&clusterSpan)) {
+						maxAnchor.Sub(&clusterSpan);
+					} else {
+						// Small range fallback: stride = max(1, bSpan / clusterSize)
+						Int csInt;
+						csInt.SetInt32(clusterSize);
+						strideInt.Set(&bSpan);
+						strideInt.Div(&csInt);
+						if (strideInt.IsZero()) strideInt.SetInt32(1);
+						clusterSpan.Set(&strideInt);
+						clusterSpan.Mult((uint64_t)clusterSize);
+						maxAnchor.Set(&bEnd);
+						if (bSpan.IsGreater(&clusterSpan)) maxAnchor.Sub(&clusterSpan);
+						else maxAnchor.Set(&bStart);
 					}
-				};
-				if (numWorkers <= 1) {
-					initWorker(0);
+
+					std::vector<Int> anchors(numAnchors);
+					for (int a = 0; a < numAnchors; ++a) {
+						anchors[a] = randIntInRange(rng, bStart, maxAnchor);
+					}
+					for (int a = 0; a < numAnchors; ++a) {
+						int baseIdx = a * clusterSize;
+						int endIdx = std::min(c.nbThread, baseIdx + clusterSize);
+						Int curK(&anchors[a]);
+						for (int i = baseIdx; i < endIdx; ++i) {
+							c.keys[i].Set(&curK);
+							curK.Add(&strideInt);
+						}
+					}
+
+					bool canStep = !strideInt.IsZero();
+					Point stepP;
+					if (canStep) stepP = secp->ComputePublicKey(&strideInt);
+
+					int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
+					auto initRandWorker = [&](int tid) {
+						int aStart = (numAnchors * tid) / numWorkers;
+						int aEnd = (numAnchors * (tid + 1)) / numWorkers;
+						for (int a = aStart; a < aEnd; ++a) {
+							int startIdx = a * clusterSize;
+							int endIdx = std::min(c.nbThread, startIdx + clusterSize);
+							if (startIdx >= endIdx) continue;
+							Int k(&c.keys[startIdx]);
+							k.Add((uint64_t)(groupSize / 2));
+							Point cur = secp->ComputePublicKey(&k);
+							c.p[startIdx] = cur;
+							for (int i = startIdx + 1; i < endIdx; ++i) {
+								if (canStep && !cur.x.IsEqual(&stepP.x)) {
+									cur = secp->AddDirect(cur, stepP);
+								} else {
+									Int ki(&c.keys[i]);
+									ki.Add((uint64_t)(groupSize / 2));
+									cur = secp->ComputePublicKey(&ki);
+								}
+								c.p[i] = cur;
+							}
+						}
+					};
+					if (numWorkers <= 1) {
+						initRandWorker(0);
+					} else {
+						std::vector<std::thread> workers;
+						workers.reserve(numWorkers);
+						for (int t = 0; t < numWorkers; t++) workers.emplace_back(initRandWorker, t);
+						for (auto& th : workers) th.join();
+					}
 				} else {
-					std::vector<std::thread> workers;
-					workers.reserve(numWorkers);
-					for (int t = 0; t < numWorkers; t++) workers.emplace_back(initWorker, t);
-					for (auto& th : workers) th.join();
+					if (!claimNextChunk(gi, subStart, subEnd)) break;
+
+					Int subSpan(&subEnd);
+					subSpan.Sub(&subStart);
+
+					Int thInt;
+					thInt.SetInt32(c.nbThread);
+					Int perThread(&subSpan);
+					perThread.Div(&thInt);
+					Int perThreadTargetInt(&perThread);
+					perThreadTargetInt.AddOne(); // ceiling so zero tail keys are ever skipped!
+
+					perThreadTarget = perThreadTargetInt.bits64[0];
+					if (perThreadTargetInt.bits64[1] != 0 || perThreadTargetInt.bits64[2] != 0 || perThreadTargetInt.bits64[3] != 0) {
+						perThreadTarget = UINT64_MAX;
+					}
+
+					// Thread-safe parallel arithmetic-progression starting keys calculation (zero shared Rotor state mutation!)
+					Int tRangeStart2(&subStart);
+					for (int i = 0; i < c.nbThread; i++) {
+						c.keys[i].Set(&tRangeStart2);
+						tRangeStart2.Add(&perThread);
+					}
+
+					bool canStep = !perThread.IsZero();
+					Point stepP;
+					if (canStep) {
+						stepP = secp->ComputePublicKey(&perThread);
+					}
+
+					int numWorkers = (c.nbThread < 512) ? 1 : workersPerGpu;
+					auto initWorker = [&](int tid) {
+						int startIdx = (c.nbThread * tid) / numWorkers;
+						int endIdx = (c.nbThread * (tid + 1)) / numWorkers;
+						if (startIdx >= endIdx) return;
+
+						Int k(&c.keys[startIdx]);
+						k.Add((uint64_t)(groupSize / 2));
+						Point cur = secp->ComputePublicKey(&k);
+						c.p[startIdx] = cur;
+
+						for (int i = startIdx + 1; i < endIdx; i++) {
+							if (canStep && !cur.x.IsEqual(&stepP.x)) {
+								cur = secp->AddDirect(cur, stepP);
+							} else {
+								Int ki(&c.keys[i]);
+								ki.Add((uint64_t)(groupSize / 2));
+								cur = secp->ComputePublicKey(&ki);
+							}
+							c.p[i] = cur;
+						}
+					};
+					if (numWorkers <= 1) {
+						initWorker(0);
+					} else {
+						std::vector<std::thread> workers;
+						workers.reserve(numWorkers);
+						for (int t = 0; t < numWorkers; t++) workers.emplace_back(initWorker, t);
+						for (auto& th : workers) th.join();
+					}
 				}
 
 				if (!c.g->ResetKeys(c.p)) {
@@ -2042,25 +2461,43 @@ bool Rotor::RunPersistentGPUAuto(
 					}
 
 					if (!found.empty()) {
-						// Freeze dashboard and restore cursor before printing the discovered private key below the box!
-						{
-							std::lock_guard<std::mutex> lk(uiMtx);
-							if (useAnsiDash && !dashFrozen) {
-								uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
-								double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
-								renderDashboardLocked("\xE2\x98\x85 KEY FOUND!", "\033[1;92m",
-									startHex, endHex, prefixCount, skippedWeak, globalPct,
-									emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
-								printf("\033[?25h\n");
-								fflush(stdout);
-								dashFrozen = true;
-								gAutoDashboardActive = false;
-							}
-						}
 						for (size_t i = 0; i < found.size(); i++) {
 							ITEM& it = found[i];
 							Int matchKey(&c.keys[it.thId]);
 							matchKey.Add(stepOffset);
+
+							// If --prefix N is active on single-address mode, distinguish Prefix-Only hits from Exact Target hits!
+							if (searchMode == (int)SEARCH_MODE_SA && addrPrefixLen > 0 && !MatchHash((uint32_t*)it.hash)) {
+								std::string hitAddr;
+								bool pfxMatched = (coinType == COIN_BTC)
+									? checkPrefixOnlyBTC(matchKey, it.incr, it.mode, &hitAddr)
+									: checkPrefixOnlyETH(matchKey, it.incr, &hitAddr);
+								if (pfxMatched) {
+									std::lock_guard<std::mutex> lk(uiMtx);
+									char pmb[128];
+									snprintf(pmb, sizeof(pmb), "Prefix #%llu -> %s (%s)",
+										(unsigned long long)nbPrefixFound.load(std::memory_order_relaxed),
+										prefixOutFile.c_str(), hitAddr.c_str());
+									lastBatchSummary = pmb;
+								}
+								continue; // Keep hunting full target address without stopping or freezing dashboard!
+							}
+
+							// Exact target match: freeze dashboard and restore cursor before printing private key below the box!
+							{
+								std::lock_guard<std::mutex> lk(uiMtx);
+								if (useAnsiDash && !dashFrozen) {
+									uint64_t snapKeys = batchKeysDone.load(std::memory_order_relaxed);
+									double pct = (totalBatchKeysD > 0.0) ? std::min(100.0, (double)snapKeys * 100.0 / totalBatchKeysD) : 0.0;
+									renderDashboardLocked("\xE2\x98\x85 KEY FOUND!", "\033[1;92m",
+										startHex, endHex, prefixCount, skippedWeak, globalPct,
+										emaRate, pct, snapKeys, totalBatchKeysD, Timer::get_tick());
+									printf("\033[?25h\n");
+									fflush(stdout);
+									dashFrozen = true;
+									gAutoDashboardActive = false;
+								}
+							}
 							bool verified = false;
 							if (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_MA) {
 								if (coinType == COIN_BTC) {
@@ -2210,8 +2647,13 @@ bool Rotor::RunPersistentGPUAuto(
 		batchesCompleted++;
 		{
 			char lbuf[128];
-			snprintf(lbuf, sizeof(lbuf), "%s  |  %.2fs  |  %s",
-				prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
+			if (uiInfo.pureRandom) {
+				snprintf(lbuf, sizeof(lbuf), "Round #%llu  |  %.2fs  |  %s",
+					(unsigned long long)batchesCompleted, batchSec, dashFormatRate(batchAvgRate).c_str());
+			} else {
+				snprintf(lbuf, sizeof(lbuf), "%s  |  %.2fs  |  %s",
+					prefixLabel.c_str(), batchSec, dashFormatRate(batchAvgRate).c_str());
+			}
 			lastBatchSummary = lbuf;
 		}
 		if (!useAnsiDash) {

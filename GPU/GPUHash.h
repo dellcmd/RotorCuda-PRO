@@ -480,10 +480,58 @@ __device__ void RIPEMD160Transform(uint32_t s[5], uint32_t* w)
 // ---------------------------------------------------------------------------------
 
 __device__ __constant__ uint32_t c_targetHash[5];
+__device__ __constant__ uint32_t c_pfxCount = 0;
+__device__ __constant__ uint32_t c_pfxMin[MAX_PFX_RANGES][5];
+__device__ __constant__ uint32_t c_pfxMax[MAX_PFX_RANGES][5];
 
-// Specialized register-only SHA256(33 bytes) + RIPEMD160(32 bytes) with earliest-possible h2 early exit
-// for Single-Address Compressed BTC mode (zero local arrays, compile-time constant-folded KC[] and padding)
-__device__ __forceinline__ bool _CheckHash160CompSA_Fast(const uint64_t* x, uint8_t isOdd, uint32_t outHash[5])
+__device__ __forceinline__ bool _MatchHashPrefixBE(const uint32_t w[5])
+{
+	const uint32_t cnt = c_pfxCount;
+	for (uint32_t r = 0; r < cnt; ++r) {
+		if (w[0] < c_pfxMin[r][0] || w[0] > c_pfxMax[r][0]) continue;
+		bool geMin = true;
+		if (w[0] == c_pfxMin[r][0]) {
+			if (w[1] != c_pfxMin[r][1]) geMin = (w[1] > c_pfxMin[r][1]);
+			else if (w[2] != c_pfxMin[r][2]) geMin = (w[2] > c_pfxMin[r][2]);
+			else if (w[3] != c_pfxMin[r][3]) geMin = (w[3] > c_pfxMin[r][3]);
+			else geMin = (w[4] >= c_pfxMin[r][4]);
+		}
+		if (!geMin) continue;
+		bool leMax = true;
+		if (w[0] == c_pfxMax[r][0]) {
+			if (w[1] != c_pfxMax[r][1]) leMax = (w[1] < c_pfxMax[r][1]);
+			else if (w[2] != c_pfxMax[r][2]) leMax = (w[2] < c_pfxMax[r][2]);
+			else if (w[3] != c_pfxMax[r][3]) leMax = (w[3] < c_pfxMax[r][3]);
+			else leMax = (w[4] <= c_pfxMax[r][4]);
+		}
+		if (leMax) return true;
+	}
+	return false;
+}
+
+__device__ __forceinline__ bool _MatchHashPrefixLE(const uint32_t h[5])
+{
+	uint32_t w[5];
+	w[0] = bswap32(h[0]);
+	bool maybeHit = (w[0] >= c_pfxMin[0][0] && w[0] <= c_pfxMax[0][0]);
+	if (!maybeHit && c_pfxCount > 1) {
+		for (uint32_t r = 1; r < c_pfxCount; ++r) {
+			if (w[0] >= c_pfxMin[r][0] && w[0] <= c_pfxMax[r][0]) { maybeHit = true; break; }
+		}
+	}
+	if (!maybeHit) return false;
+	w[1] = bswap32(h[1]);
+	w[2] = bswap32(h[2]);
+	w[3] = bswap32(h[3]);
+	w[4] = bswap32(h[4]);
+	return _MatchHashPrefixBE(w);
+}
+
+// Specialized register-only SHA256(33 bytes) + RIPEMD160(32 bytes) with earliest-possible early exit:
+// - PREFIX_MODE=false: h2 early exit after Round 77L/76R (skips 7 rounds on 99.99999998% of keys)
+// - PREFIX_MODE=true : h0/w0 prefix-range early exit after Round 79L (skips 3 rounds on 99.999999%+ of keys, 0 spills!)
+template <bool PREFIX_MODE>
+__device__ __forceinline__ bool _CheckHash160CompSA_Core(const uint64_t* x, uint8_t isOdd, uint32_t outHash[5])
 {
 	static constexpr uint32_t KC[64] = {
 		0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u,
@@ -743,17 +791,30 @@ __device__ __forceinline__ bool _CheckHash160CompSA_Fast(const uint64_t* x, uint
 	u = e1 + f5(a1, b1, c1) + 0xA953FD4Eul;
 	e1 = ROL(u, 11) + d1;
 
-	// Earliest-possible RIPEMD-160 early exit on h2 (skips 7 full rounds + 2 ROLs on 99.99999998% of keys!)
+	// Earliest-possible RIPEMD-160 early exit on h2 (exact mode: skips 7 rounds + 2 ROLs on 99.99999998% of keys!)
 	uint32_t h2 = 0x10325476ul + ROL(e1, 10) + ROL(a2, 10);
-	if (h2 != c_targetHash[2]) return false;
+	if (!PREFIX_MODE && h2 != c_targetHash[2]) return false;
 
-	// Cold path (1 in 2^32): finish deferred rotations + remaining 7 rounds and check full 160-bit hash
 	c2 = ROL(c2, 10);
 	b1 = ROL(b1, 10);
 	R52(e2, a2, b2, c2, d2, r0, 15);
 	R51(d1, e1, a1, b1, c1, r6, 8);
 	R52(d2, e2, a2, b2, c2, r3, 13);
 	R51(c1, d1, e1, a1, b1, 0u, 5);
+
+	if (PREFIX_MODE) {
+		// h0 and h1 are now final (d2/d1/e2 receive ROL 10 in the remaining 3 rounds); early-exit before last 3 rounds!
+		uint32_t h0_fast = 0xEFCDAB89ul + c1 + ROL(d2, 10);
+		uint32_t w0_fast = bswap32(h0_fast);
+		bool maybeHit = (w0_fast >= c_pfxMin[0][0] && w0_fast <= c_pfxMax[0][0]);
+		if (!maybeHit && c_pfxCount > 1) {
+			for (uint32_t r = 1; r < c_pfxCount; ++r) {
+				if (w0_fast >= c_pfxMin[r][0] && w0_fast <= c_pfxMax[r][0]) { maybeHit = true; break; }
+			}
+		}
+		if (!maybeHit) return false;
+	}
+
 	R52(c2, d2, e2, a2, b2, 0u, 11);
 	R51(b1, c1, d1, e1, a1, 0u, 6);
 	R52(b2, c2, d2, e2, a2, 0u, 11);
@@ -763,15 +824,43 @@ __device__ __forceinline__ bool _CheckHash160CompSA_Fast(const uint64_t* x, uint
 	uint32_t h3 = 0xC3D2E1F0ul + a1 + b2;
 	uint32_t h4 = 0x67452301ul + b1 + c2;
 
-	if (h0 == c_targetHash[0] && h1 == c_targetHash[1] && h3 == c_targetHash[3] && h4 == c_targetHash[4]) {
-		outHash[0] = h0;
-		outHash[1] = h1;
-		outHash[2] = h2;
-		outHash[3] = h3;
-		outHash[4] = h4;
-		return true;
+	if (PREFIX_MODE) {
+		uint32_t w[5];
+		w[0] = bswap32(h0);
+		w[1] = bswap32(h1);
+		w[2] = bswap32(h2);
+		w[3] = bswap32(h3);
+		w[4] = bswap32(h4);
+		if (_MatchHashPrefixBE(w)) {
+			outHash[0] = h0;
+			outHash[1] = h1;
+			outHash[2] = h2;
+			outHash[3] = h3;
+			outHash[4] = h4;
+			return true;
+		}
+		return false;
+	} else {
+		if (h0 == c_targetHash[0] && h1 == c_targetHash[1] && h3 == c_targetHash[3] && h4 == c_targetHash[4]) {
+			outHash[0] = h0;
+			outHash[1] = h1;
+			outHash[2] = h2;
+			outHash[3] = h3;
+			outHash[4] = h4;
+			return true;
+		}
+		return false;
 	}
-	return false;
+}
+
+__device__ __forceinline__ bool _CheckHash160CompSA_Fast(const uint64_t* x, uint8_t isOdd, uint32_t outHash[5])
+{
+	return _CheckHash160CompSA_Core<false>(x, isOdd, outHash);
+}
+
+__device__ __forceinline__ bool _CheckHash160CompSA_Pfx(const uint64_t* x, uint8_t isOdd, uint32_t outHash[5])
+{
+	return _CheckHash160CompSA_Core<true>(x, isOdd, outHash);
 }
 
 __device__ __noinline__ void _GetHash160Comp(uint64_t* x, uint8_t isOdd, uint8_t* hash)

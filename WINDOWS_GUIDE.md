@@ -79,18 +79,28 @@ RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 4000
 python supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000000000000000:7fffffffffffffffff --gpui 0 --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db --max-temp 87
 ```
 
-### 5. Multi-GPU Run (`GPU 0` & `GPU 1` — Auto-Grid & Mixed-GPU Load Balancing)
+### 5. Multi-GPU Run (`GPU 0` & `GPU 1` — Dynamic Work-Stealing & Fixed Colored Dashboard)
 ```bat
 RotorCuda-PRO.exe -g --gpui 0,1 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 ```
-*(Omitting `--gpux` automatically configures `4×SM,256` per GPU — e.g. `680×256` on RTX 5090 + `336×256` on RTX 5080 — and distributes each batch proportionally to each card's power so neither GPU sits idle. Pass a single `--filter` digit: `0`, `1`, or `2`.)*
+*(Omitting `--gpux` automatically configures `4×SM,256` per GPU — e.g. `680×256` on RTX 5090 + `336×256` on RTX 5080 — and Guided Dynamic Work-Stealing keeps all GPUs busy up to ~99% of every batch with a fixed in-place colored dashboard. Pass a single `--filter` digit: `0`, `1`, or `2`.)*
 
-### 6. CPU-Only Mode (Works on All Windows 7 / 8 / 10 / 11 PCs Without NVIDIA GPU)
+### 6. Address Prefix Capture (`--prefix N` -> `Prefix.txt`) + Optional Pure Random (`--random -r 20`)
+Save every discovered address matching the first `N` characters of the target (e.g. `--prefix 8` -> `1PWo3JeB...`) to an independent `Prefix.txt` file via CPU verification **without stopping** the hunt for the full target address:
+```bat
+RotorCuda-PRO.exe -g --gpui 0,1 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --prefix 8 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+Pure continuous CSPRNG random jumps every `20` billion keys with `--prefix 8` logging to `Prefix.txt`:
+```bat
+RotorCuda-PRO.exe -g --gpui 0,1 -m address --coin BTC -o Found.txt -a --random -r 20 --range 400000000000000000:7fffffffffffffffff --prefix 8 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+### 7. CPU-Only Mode (Works on All Windows 7 / 8 / 10 / 11 PCs Without NVIDIA GPU)
 ```bat
 RotorCuda-PRO.exe -t 8 -m address --coin BTC -o Found_CPU.txt --range 400000000000000000:4000000000ffffffff 1PhrWErfuHyu3g8xAjGCyCwaN4BRY5EGUe
 ```
 
-### 7. Ethereum Single-Address Search
+### 8. Ethereum Single-Address Search
 ```bat
 RotorCuda-PRO.exe -g --gpui 0 -m address --coin ETH -o Found_ETH.txt --range 1:+ffffffffffff 0xYourTargetEthAddress
 ```

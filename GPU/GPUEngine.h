@@ -50,6 +50,13 @@
 #define ITEM_SIZE_X 40
 #define ITEM_SIZE_X32 (ITEM_SIZE_X/4)
 
+#define MAX_PFX_RANGES 4
+
+struct PrefixRange {
+	uint32_t minW[5]; // Big-endian 32-bit words of 20-byte Hash160/Keccak160 lower bound
+	uint32_t maxW[5]; // Big-endian 32-bit words of 20-byte Hash160/Keccak160 upper bound
+};
+
 typedef struct {
 	uint32_t thId;
 	int16_t  incr;
@@ -75,6 +82,7 @@ public:
 	bool ResetKeys(Point* p);
 	void Sync();
 	void BindDevice();
+	void SetPrefixRanges(const std::vector<PrefixRange>& ranges);
 
 	bool LaunchSEARCH_MODE_MA(std::vector<ITEM>& dataFound, bool spinWait = false);
 	bool LaunchSEARCH_MODE_SA(std::vector<ITEM>& dataFound, bool spinWait = false);
@@ -104,6 +112,7 @@ private:
 	int nbThread = 0;
 	int nbThreadPerGroup = 0;
 	int gpuId = -1;
+	int pfxRangeCount = 0;
 
 	uint32_t* inputHashORxpoint = nullptr;
 	uint32_t* inputHashORxpointPinned = nullptr;

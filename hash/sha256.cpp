@@ -61,9 +61,22 @@ inline uint32_t _rotr(uint32_t x, uint8_t r)
     h = t1 + t2;
 
 #ifdef BSWAP
-#define WRITEBE32(ptr,x) *((uint32_t *)(ptr)) = _byteswap_ulong(x)
-#define WRITEBE64(ptr,x) *((uint64_t *)(ptr)) = _byteswap_uint64(x)
-#define READBE32(ptr) (uint32_t)_byteswap_ulong(*(uint32_t *)(ptr))
+static inline uint32_t _read_be32(const unsigned char* ptr) {
+    uint32_t v;
+    memcpy(&v, ptr, 4);
+    return _byteswap_ulong(v);
+}
+static inline void _write_be32(unsigned char* ptr, uint32_t x) {
+    uint32_t v = _byteswap_ulong(x);
+    memcpy(ptr, &v, 4);
+}
+static inline void _write_be64(unsigned char* ptr, uint64_t x) {
+    uint64_t v = _byteswap_uint64(x);
+    memcpy(ptr, &v, 8);
+}
+#define WRITEBE32(ptr,x) _sha256::_write_be32((unsigned char *)(ptr), (uint32_t)(x))
+#define WRITEBE64(ptr,x) _sha256::_write_be64((unsigned char *)(ptr), (uint64_t)(x))
+#define READBE32(ptr) _sha256::_read_be32((const unsigned char *)(ptr))
 #else
 #define WRITEBE32(ptr,x) *(ptr) = x
 #define WRITEBE64(ptr,x) *(ptr) = x
@@ -496,7 +509,7 @@ void sha256_checksum(uint8_t *input, int length, uint8_t *checksum)
     uint8_t b[64];
     memcpy(b, input, length);
     memcpy(b + length, _sha256::pad, 56 - length);
-    WRITEBE64(b + 56, length << 3);
+    WRITEBE64(b + 56, (uint64_t)length << 3);
     _sha256::Transform2(s, b);
     WRITEBE32(checksum, s[0]);
 
