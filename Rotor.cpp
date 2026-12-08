@@ -359,6 +359,170 @@ double log1(double x)
 	return -x - (x * x) / 2.0 - (x * x * x) / 3.0 - (x * x * x * x) / 4.0;
 }
 
+static void getTerminalSize(int& outCols, int& outRows);
+static int dashVisibleWidth(const std::string& s);
+static std::string dashClampAnsi(const std::string& s, int maxVisible, int& outVis);
+static std::string dashTrunc(const std::string& s, size_t maxLen);
+
+static std::string greenBoxLine(const std::string& margin, const std::string& styledInner, int innerWidth)
+{
+	int vis = 0;
+	std::string clamped = dashClampAnsi(styledInner, innerWidth, vis);
+	int pad = (vis < innerWidth) ? (innerWidth - vis) : 0;
+	std::string out;
+	out.reserve(margin.size() + clamped.size() + pad + 48);
+	out += margin;
+	out += "\033[1;92m\xE2\x95\x91\033[0m"; // ║ (bright emerald green)
+	out += clamped;
+	if (pad > 0) out.append((size_t)pad, ' ');
+	out += "\033[1;92m\xE2\x95\x91\033[0m\033[K\n";
+	return out;
+}
+
+static std::string greenRuleLine(const std::string& margin, const char* left, const char* fill, const char* right, int innerWidth)
+{
+	std::string out;
+	out.reserve(margin.size() + innerWidth * 3 + 36);
+	out += margin;
+	out += "\033[1;92m";
+	out += left;
+	for (int i = 0; i < innerWidth; ++i) out += fill;
+	out += right;
+	out += "\033[0m\033[K\n";
+	return out;
+}
+
+static std::string greenFooterLine(const std::string& margin, const std::string& styledBadge, int badgeVis, int innerWidth)
+{
+	if (badgeVis + 4 > innerWidth) {
+		return greenRuleLine(margin, "\xE2\x95\x9A", "\xE2\x95\x90", "\xE2\x95\x9D", innerWidth);
+	}
+	int rem = innerWidth - badgeVis;
+	int leftEq = rem / 2;
+	int rightEq = rem - leftEq;
+	std::string out;
+	out.reserve(margin.size() + innerWidth * 3 + 96);
+	out += margin;
+	out += "\033[1;92m\xE2\x95\x9A"; // ╚
+	for (int i = 0; i < leftEq; ++i) out += "\xE2\x95\x90";
+	out += "\033[0m" + styledBadge + "\033[1;92m";
+	for (int i = 0; i < rightEq; ++i) out += "\xE2\x95\x90";
+	out += "\xE2\x95\x9D\033[0m\033[K\n"; // ╝
+	return out;
+}
+
+static std::string buildGreenCelebrationBox(
+	const std::string& addr,
+	const std::string& pAddr,
+	const std::string& pAddrHex,
+	const std::string& pubKey,
+	int coinType,
+	const std::string& outputFile,
+	bool useAnsi)
+{
+	static const char* DEV_BTC_ADDR = "bc1qsca4zt69ny9hc54wqd4neu6eu2shh2cr8ezfn0";
+	static const char* DEV_TELEGRAM = "@Dellcmd";
+
+	if (!useAnsi) {
+		std::string plain = "\n  +==============================================================================================+\n";
+		plain += "  |   * CONGRATULATIONS! PRIVATE KEY SUCCESSFULLY DISCOVERED! *                                  |\n";
+		plain += "  +----------------------------------------------------------------------------------------------+\n";
+		plain += "  |  PubAddress : " + addr + "\n";
+		if (coinType == COIN_BTC) {
+			plain += "  |  Priv (WIF) : " + pAddr + "\n";
+		}
+		plain += "  |  Priv (HEX) : " + pAddrHex + "\n";
+		plain += "  |  PubK (HEX) : " + pubKey + "\n";
+		if (!outputFile.empty()) {
+			plain += "  |  Saved File : " + outputFile + "\n";
+		}
+		plain += "  +----------------------------------------------------------------------------------------------+\n";
+		plain += "  |  Congratulations on your discovery! Support ongoing RotorCuda-PRO development:               |\n";
+		plain += std::string("  |  Support BTC: ") + DEV_BTC_ADDR + "   |   Telegram: " + DEV_TELEGRAM + "\n";
+		plain += "  +==============================================================================================+\n\n";
+		return plain;
+	}
+
+	int termCols = 116, termRows = 28;
+	getTerminalSize(termCols, termRows);
+	int boxW = std::max(78, std::min(120, (termCols >= 84) ? (termCols - 4) : (termCols - 2)));
+	int innerW = boxW - 2;
+	std::string margin = (termCols >= boxW + 4) ? "  " : "";
+	int valW = std::max(40, innerW - 19);
+	bool wide = (innerW >= 92);
+
+	std::string box;
+	box.reserve(3072);
+	box += "\n";
+
+	// Top bright-green border
+	box += greenRuleLine(margin, "\xE2\x95\x94", "\xE2\x95\x90", "\xE2\x95\x97", innerW); // ╔═╗
+
+	// Celebratory Title Banner with joyful golden & emerald symbols (★ ✦ ♛)
+	{
+		std::string left;
+		if (wide) {
+			left = "  \033[1;93m\xE2\x98\x85 \xE2\x9C\xA6 \xE2\x99\x9B\033[0m   \033[1;92mCONGRATULATIONS! PRIVATE KEY SUCCESSFULLY DISCOVERED!\033[0m   \033[1;93m\xE2\x99\x9B \xE2\x9C\xA6 \xE2\x98\x85\033[0m";
+		} else {
+			left = "  \033[1;93m\xE2\x98\x85 \xE2\x9C\xA6\033[0m \033[1;92mCONGRATULATIONS! PRIVATE KEY DISCOVERED!\033[0m \033[1;93m\xE2\x9C\xA6 \xE2\x98\x85\033[0m";
+		}
+		std::string right = "\033[90m[\033[0m \033[1;92m\xE2\x9C\x93 SAVED\033[0m \033[90m]\033[0m  ";
+		int gap = innerW - dashVisibleWidth(left) - dashVisibleWidth(right);
+		if (gap < 1) gap = 1;
+		box += greenBoxLine(margin, left + std::string((size_t)gap, ' ') + right, innerW);
+	}
+
+	// Divider
+	box += greenRuleLine(margin, "\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", innerW); // ╠═╣
+
+	// Discovered Result Rows — ALL rendered in vivid bright emerald green!
+	box += greenBoxLine(margin,
+		"  \033[1;92m\xE2\x98\x85 PubAddress :\033[0m \033[1;92m" + dashTrunc(addr, (size_t)valW) + "\033[0m",
+		innerW);
+	if (coinType == COIN_BTC) {
+		box += greenBoxLine(margin,
+			"  \033[1;92m\xE2\x98\x85 Priv (WIF) :\033[0m \033[1;92m" + dashTrunc(pAddr, (size_t)valW) + "\033[0m",
+			innerW);
+	}
+	box += greenBoxLine(margin,
+		"  \033[1;92m\xE2\x98\x85 Priv (HEX) :\033[0m \033[1;92m" + dashTrunc(pAddrHex, (size_t)valW) + "\033[0m",
+		innerW);
+	box += greenBoxLine(margin,
+		"  \033[1;92m\xE2\x98\x85 PubK (HEX) :\033[0m \033[1;92m" + dashTrunc(pubKey, (size_t)valW) + "\033[0m",
+		innerW);
+	if (!outputFile.empty()) {
+		box += greenBoxLine(margin,
+			"  \033[1;32m\xE2\x9C\x93 Saved File :\033[0m \033[1;92m" + dashTrunc(outputFile, (size_t)valW) + "\033[0m",
+			innerW);
+	}
+
+	// Divider before Developer Support & Celebration section
+	box += greenRuleLine(margin, "\xE2\x95\xA0", "\xE2\x95\x90", "\xE2\x95\xA3", innerW); // ╠═╣
+
+	if (wide) {
+		box += greenBoxLine(margin,
+			"  \033[1;93m\xE2\x99\xA5 \xE2\x9C\xA6\033[0m \033[1;97mCongratulations on your lucky win! Support the developer to keep RotorCuda-PRO growing:\033[0m",
+			innerW);
+		box += greenBoxLine(margin,
+			std::string("  \033[1;93m\xE2\x97\x86 Support BTC :\033[0m \033[1;92m") + DEV_BTC_ADDR
+			+ "\033[0m   \033[90m|\033[0m   \033[1;96mTelegram: " + DEV_TELEGRAM + "\033[0m",
+			innerW);
+	} else {
+		box += greenBoxLine(margin,
+			"  \033[1;93m\xE2\x99\xA5\033[0m \033[1;97mCongratulations! Support RotorCuda-PRO developer:\033[0m",
+			innerW);
+		box += greenBoxLine(margin,
+			std::string("  \033[1;93m\xE2\x97\x86 BTC :\033[0m \033[1;92m") + DEV_BTC_ADDR + "\033[0m",
+			innerW);
+	}
+
+	// Bottom celebratory border
+	std::string footStyled = "\033[1;93m [ \xE2\x98\x85 \xE2\x9C\xA6  HAPPY HUNTING & THANK YOU FOR YOUR SUPPORT!  \xE2\x9C\xA6 \xE2\x98\x85 ] \033[0m";
+	int footVis = dashVisibleWidth(footStyled);
+	box += greenFooterLine(margin, footStyled, footVis, innerW);
+	return box;
+}
+
 void Rotor::output(std::string addr, std::string pAddr, std::string pAddrHex, std::string pubKey)
 {
 
@@ -394,13 +558,8 @@ void Rotor::output(std::string addr, std::string pAddr, std::string pAddrHex, st
 		fclose(f);
 	}
 
-	std::string block = "\n  ================================================================================================\n";
-	block += "  PubAddress: " + addr + "\n";
-	if (coinType == COIN_BTC) {
-		block += "  Priv (WIF): " + pAddr + "\n";
-	}
-	block += "  Priv (HEX): " + pAddrHex + "\n";
-	block += "  PubK (HEX): " + pubKey + "\n\n";
+	bool useAnsiBox = (display > 0) && Rotor::InitConsoleUI();
+	std::string block = buildGreenCelebrationBox(addr, pAddr, pAddrHex, pubKey, coinType, outputFile, useAnsiBox);
 
 	lastFoundAddr = addr;
 	lastFoundBlock = block;
@@ -2223,13 +2382,13 @@ bool Rotor::RunPersistentGPUAuto(
 				const char* modeTitle = uiInfo.pureRandom
 					? "PERSISTENT GPU RANDOM ENGINE"
 					: (uiInfo.directRange ? "PERSISTENT GPU DIRECT SCAN ENGINE" : "PERSISTENT GPU AUTO-MODE ENGINE");
-				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0.7\033[0m   \033[90m|\033[0m   \033[1;96m")
+				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0.8\033[0m   \033[90m|\033[0m   \033[1;96m")
 					+ modeTitle + "\033[0m";
 			} else {
 				const char* modeTitle = uiInfo.pureRandom
 					? "PERSISTENT RANDOM MODE"
 					: (uiInfo.directRange ? "DIRECT GPU RANGE SCAN" : "PERSISTENT AUTO-MODE");
-				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0.7\033[0m  \033[90m|\033[0m  \033[1;96m")
+				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0.8\033[0m  \033[90m|\033[0m  \033[1;96m")
 					+ modeTitle + "\033[0m";
 			}
 			std::string right = "\033[90m[\033[0m " + statusColor + statusBadge + "\033[0m \033[90m]\033[0m  ";
@@ -3262,13 +3421,13 @@ bool Rotor::RunPersistentCPUAuto(
 				const char* modeTitle = uiInfo.pureRandom
 					? "PERSISTENT CPU RANDOM ENGINE"
 					: (uiInfo.directRange ? "PERSISTENT CPU DIRECT SCAN ENGINE" : "PERSISTENT CPU AUTO-MODE ENGINE");
-				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0.7\033[0m   \033[90m|\033[0m   \033[1;96m")
+				left = std::string("   \033[1;96m\xE2\x97\x86\033[0m  \033[1;97mROTORCUDA-PRO v2.0.8\033[0m   \033[90m|\033[0m   \033[1;96m")
 					+ modeTitle + "\033[0m";
 			} else {
 				const char* modeTitle = uiInfo.pureRandom
 					? "CPU RANDOM MODE"
 					: (uiInfo.directRange ? "DIRECT CPU RANGE SCAN" : "CPU AUTO-MODE");
-				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0.7\033[0m  \033[90m|\033[0m  \033[1;96m")
+				left = std::string("  \033[1;96m\xE2\x97\x86\033[0m \033[1;97mROTORCUDA-PRO v2.0.8\033[0m  \033[90m|\033[0m  \033[1;96m")
 					+ modeTitle + "\033[0m";
 			}
 			std::string right = "\033[90m[\033[0m " + statusColor + statusBadge + "\033[0m \033[90m]\033[0m  ";

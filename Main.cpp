@@ -14,7 +14,7 @@
 #include <unistd.h>
 #endif
 
-#define RELEASE "PRO v2.0.7 (RotorCuda-PRO)"
+#define RELEASE "PRO v2.0.8 (RotorCuda-PRO)"
 
 using namespace std;
 bool should_exit = false;

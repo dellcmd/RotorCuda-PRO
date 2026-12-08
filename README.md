@@ -2,7 +2,7 @@
 
 # RotorCuda-PRO
 
-### High-Performance CUDA Bitcoin & Multi-Target Keyspace Engine (`secp256k1` + `Hash160`) with Zero-Spill PTX Arithmetic, 32-Bit `InvModP`, 7-Round RIPEMD-160 Early Exit, Multi-Address `BinSort` & Persistent Auto-Mode
+### High-Performance CUDA Bitcoin & Multi-Target Keyspace Engine (`secp256k1` + `Hash160`) with Universal Colored Console UI, Zero-Spill PTX Arithmetic, Zero-Overhead `--prefix` Logger, Async Multi-GPU CSPRNG Random Engine, `BinSort` & Persistent Auto-Mode
 
 [![Linux](https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20%7C%20Pop!__OS%20(x86__64)-FCC624?style=for-the-badge&logo=linux&logoColor=black)](#build-instructions)
 [![Windows](https://img.shields.io/badge/Windows-7%20%7C%208%20%7C%2010%20%7C%2011%20(x64%20Installer%20%2B%20Portable)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](WINDOWS_GUIDE.md)
@@ -46,8 +46,8 @@
 | **[`PTX Field Math`](#key-enhancements)** <br> `GPU/GPUMath.h` | $\color{#10B981}{\textbf{\textsf{Zero-Spill 32-Bit PTX Math}}}$ · $\color{#F59E0B}{\textbf{\textsf{PSCKangaroo Port}}}$ <br> <span style="color:#10B981">• Ported `RCGpuUtils.h` `2^256 ≡ 0x1000003D1 (mod P)` reduction into streaming `mad.wide.u32` `rc_reduce_512` (`2` temp regs vs `14`, `-11` instructions/op).<br>• Ported 32-bit **Bernstein-Yang `InvModP`** into `_ModInv` (`16,480 B` stack, **`0 B` spills**).<br>• Removed `: "memory"` clobbers across all PTX macros + branchless `ModNeg256` & `ModSub256`.</span> |
 | **[`Hash160 Pipeline`](#key-enhancements)** <br> `GPU/GPUHash.h` | $\color{#10B981}{\textbf{\textsf{7-Round RIPEMD160 Exit}}}$ · $\color{#F59E0B}{\textbf{\textsf{79 Pct Kernel Time}}}$ <br> <span style="color:#10B981">• Optimal **`h2` early exit** after Round 77L / 76R rejects **`99.99999998%`** of keys while skipping 7 full rounds + 2 rotations.<br>• Register-only 33-byte SHA-256 with `static constexpr KC[64]` folding, single-cycle `__funnelshift_r/l`, and `__constant__ c_targetHash[5]`.</span> |
 | **[`Fused GPU Kernel`](#key-enhancements)** <br> `GPU/GPUCompute.h` | $\color{#10B981}{\textbf{\textsf{DX-Less Fused Kernel}}}$ · $\color{#F59E0B}{\textbf{\textsf{75 Pct Smaller Stack}}}$ <br> <span style="color:#10B981">• Rebuilt `ComputeKeysCompSEARCH_MODE_SA` without `dx[]` (`65,760 B → 16,480 B`, **`0 B` spills**).<br>• Register prefix accumulator eliminates `512` local-mem loads/group; `__constant__` generator tables (`GRP_SIZE <= 1024`), `GROUPS_PER_STEP=4`, `#pragma unroll 1`.</span> |
-| **[`CUDA Async Runtime`](#key-enhancements)** <br> `GPU/GPUEngine.cu` | $\color{#10B981}{\textbf{\textsf{Async Streams and Max L1}}}$ · $\color{#F59E0B}{\textbf{\textsf{128 KB L1 Cache}}}$ <br> <span style="color:#10B981">• Double-buffered `outputBuffer[2]` with `cudaEventBlockingSync`, skips extra D2H copy when `nbFound == 0`, adds `ResetKeys()` / `Sync()`.<br>• Enables **`cudaSharedmemCarveoutMaxL1`**, Ada/Hopper/Blackwell core detection, and optimal `4×SM×256` grid (`96×256` on RTX 4060).</span> |
-| **[`Persistent Auto-Mode`](#key-enhancements)** <br> `AutoMode.cpp` | $\color{#10B981}{\textbf{\textsf{Zero-Restart Engine}}}$ · $\color{#F59E0B}{\textbf{\textsf{Under 8 ms Switch}}}$ <br> <span style="color:#10B981">• Keeps CUDA context live in RAM (`< 8 ms` batch switch vs `15–30s` restarts) + parallel CPU key init + `O(1)` `stepOffset`.<br>• Smart Weak-Range Filter (`--filter 0,1,2`, `--edge-skip`): Shannon entropy `>= 2.25`, distinct hex `>= 5`, no repeats, Hamming window, `O(log N)` gap picker, atomic `smart_history.db`, and chunked `resume.state`.</span> |
+| **[`CUDA Async Runtime`](#key-enhancements)** <br> `GPU/GPUEngine.cu` | $\color{#10B981}{\textbf{\textsf{Zero-Waste Pipeline and sm\_120}}}$ · $\color{#F59E0B}{\textbf{\textsf{CUDA 12.8 Blackwell}}}$ <br> <span style="color:#10B981">• Double-buffered `outputBuffer[2]` + dedicated non-blocking `cudaReadbackStream` + zero-waste bounded pipeline drain (`0%` `--prefix` penalty, `+5.5%` to `+12%` jump gain).<br>• Native **Blackwell `sm_120`** Windows x64 codegen (`RTX 5090 / 5080`) alongside `sm_52..sm_89`, `cudaSharedmemCarveoutMaxL1`, and live throughput-weighted Multi-GPU work-stealing.</span> |
+| **[`Universal Colored UI`](#screenshots)** <br> `Rotor.cpp` + `AutoMode.cpp` | $\color{#10B981}{\textbf{\textsf{All-Mode Colored Console}}}$ · $\color{#F59E0B}{\textbf{\textsf{64x Faster IntGroup Init}}}$ <br> <span style="color:#10B981">• Full-screen colored console dashboard across **every** command (`-a` Auto-Mode, `--random` / `-r` Async CSPRNG, Direct `--range` scans, Multi-Target `-i`, and CPU `-t`) + **Bright Green Key Discovery & Celebration Box**.<br>• `IntGroup` batched EC point initialization (`370K` threads in `~10 ms`), Zero-Barrier Async Multi-GPU Random (`128` CSPRNG anchors/GPU), and independent `--prefix N -> Prefix.txt` logger.</span> |
 | **[`Multi-Target Suite`](#multi-address-mode--binsort-utility)** <br> `Rotor.cpp` + `BinSort/` | $\color{#10B981}{\textbf{\textsf{Multi-Address and BinSort}}}$ · $\color{#A855F7}{\textbf{\textsf{Bundled Toolset}}}$ <br> <span style="color:#10B981">• Parallel scanning of sorted binary `.bin` files containing `20B` Hash160 (`BTC`/`ETH`) or `32B` X-points via Bloom filter + `CheckBinary` binary search.<br>• Includes [`BinSort/`](BinSort/) Python converters and `Introsort` binary sorter.</span> |
 | **[`Thermal Supervisor`](#supervisor-options)** <br> `supervisor.py` + `Rotor.h` | $\color{#10B981}{\textbf{\textsf{Non-Destructive Cooldown}}}$ · $\color{#F59E0B}{\textbf{\textsf{Zero Progress Lost}}}$ <br> <span style="color:#10B981">• Sends `SIGUSR1` at `--max-temp 87` to pause GPU launches `25s` with **0% lost batch progress**.<br>• Isolated session (`start_new_session=True`) for clean single `Ctrl+C` exit, `nullptr` init fixing `free(): invalid pointer`, and `Makefile`/`g++-12` fixes.</span> |
 
@@ -69,17 +69,72 @@
 
 ## Screenshots
 
-<details open>
-<summary><b>Live RTX 4060 Sustained Benchmark & Persistent Zero-Restart Auto-Mode</b></summary>
+Every command in **RotorCuda-PRO `v2.0.8`** launches the unified, flicker-free colored console dashboard (Linux & Windows `CMD` / PowerShell / Windows Terminal). Below are real runtime captures paired with the exact single-line command used for each mode:
 
-![Benchmark](assets/screenshot_benchmark.png)
-![AutoMode](assets/screenshot_automode.png)
+### 1. Persistent Smart Auto-Mode (Without `--prefix` — Zero-Restart + Level-2 Smart Filter)
 
-</details>
+Scans non-overlapping `2^36` prefix batches at **`1.243 Gk/s`** sustained on RTX 4060 Laptop GPU, automatically skipping weak/low-entropy prefixes and persisting scanned intervals in `smart_history.db`:
+
+```bash
+./RotorCuda-PRO -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+![Persistent Smart Auto-Mode Without Prefix](assets/screenshot_ui_automode.jpg)
+
+---
+
+### 2. Persistent Smart Auto-Mode WITH `--prefix 8` (Independent `Prefix.txt` Logger at 0% Speed Loss)
+
+Captures every address matching the first **8 characters** of the target (`1PWo3JeB...`) into an independent `Prefix.txt` file while keeping both **`✓ Last Batch`** and **`★ Last Prefix`** permanently visible on screen without stopping the hunt:
+
+```bash
+./RotorCuda-PRO -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --prefix 8 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+![Persistent Auto-Mode With --prefix 8](assets/screenshot_ui_prefix8.jpg)
+
+---
+
+### 3. Custom Hex Prefix Width (`--prefix-len 7`) + `--prefix 7` & Instant Interrupted-Batch Resume
+
+Resumes an interrupted `7+11` (`2^44` keys/prefix) batch seamlessly from `resume.state` while logging 7-character partial address hits (`1PWo3Je...`) into `Prefix.txt`:
+
+```bash
+./RotorCuda-PRO -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --prefix-len 7 --batch 1 --filter 2 --edge-skip 0.5 --prefix 7 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+![Auto-Mode With --prefix 7 and Instant Resume](assets/screenshot_ui_prefix7_resume.jpg)
+
+---
+
+### 4. Pure Zero-Barrier Async Random Engine (`--random -r 1` Only — Continuous CSPRNG Jumps)
+
+Runs pure OS-CSPRNG random jumps (`128` parallel anchors per GPU, no History DB required — even without `-a`), sustaining **`1.236 Gk/s`** across **11,400+ jumps (`11.47 Trillion` keys)** with zero cross-GPU barrier stalls:
+
+```bash
+./RotorCuda-PRO -g --gpui 0 -m address --coin BTC -o Found.txt --random -r 1 --range 400000000000000000:7fffffffffffffffff 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+![Pure CSPRNG Random Engine](assets/screenshot_ui_random.jpg)
+
+---
+
+### 5. Real Key Discovery — Bright Green Result & Celebration Box (`[ ★ KEY FOUND! ]`)
+
+When a target private key is discovered, the dashboard freezes at **`[ ★ KEY FOUND! ]`**, saves clean `WIF` / `HEX` credentials to the output file, and renders the **Bright Emerald Green Celebration & Developer Support Box** right below the dashboard:
+
+```bash
+./RotorCuda-PRO -g --gpui 0 -m address --coin BTC -o Found_t3.txt --random -r 1 --range 400000000000000000:400000000fffffffff 1AFR9GmJv741FdXYSLzEsZgumEzfdnQ1sD
+```
+
+![Live Key Discovery with Bright Green Result & Celebration Box](assets/screenshot_ui_green_found_box.jpg)
 
 <details>
-<summary><b>PTXAS Zero-Spill Compilation & 3/3 Exact Key Recovery Verification</b></summary>
+<summary><b>Additional Runtime & Compilation Captures (Random Hit Capture, PTXAS Zero-Spill Build & Legacy Benchmarks)</b></summary>
 
+![Random Mode Live Discovery Capture](assets/screenshot_ui_random_hit.jpg)
+![Benchmark](assets/screenshot_benchmark.png)
+![AutoMode](assets/screenshot_automode.png)
 ![Compile](assets/screenshot_compile.png)
 ![Verification](assets/screenshot_found.png)
 
@@ -189,10 +244,16 @@ Download **`RotorCuda-PRO-v2.0-Windows-x64-Setup.exe`** (Installer) or **`Portab
 REM 1. Check NVIDIA GPU & self-test
 RotorCuda-PRO.exe -l && RotorCuda-PRO.exe -c
 
-REM 2. Start 24/7 Persistent Auto-Mode (Puzzle 71 — single GPU or --gpui 0,1 for Multi-GPU)
+REM 2. Start 24/7 Persistent Auto-Mode (Puzzle 71 — single GPU or --gpui 0,1,2,3 for Multi-GPU)
 RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 
-REM 3. Multi-Address mode (sort first with BinSort.exe 20)
+REM 3. Persistent Auto-Mode + Independent Partial-Address Prefix Logger (--prefix 8 -> Prefix.txt)
+RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --prefix 8 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+
+REM 4. Pure Zero-Barrier Async Random Engine (--random -r 50, works with 1 to 16 mixed GPUs)
+RotorCuda-PRO.exe -g --gpui 0 -m address --coin BTC -o Found.txt --random -r 50 --range 400000000000000000:7fffffffffffffffff --prefix 8 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+
+REM 5. Multi-Address mode (sort first with BinSort.exe 20)
 BinSort\BinSort.exe 20 targets_raw.bin targets_sorted.bin && RotorCuda-PRO.exe -g --gpui 0 -m addresses --coin BTC -o Found_Multi.txt --range 400000000000000000:4000000000ffffffff -i targets_sorted.bin
 ```
 
@@ -319,14 +380,20 @@ python3 supervisor.py --target 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU --range 400000
 ```
 > **Clean Stop & Instant Resume:** Press `Ctrl+C` **once** — `supervisor.py` isolates the process session so `RotorCuda-PRO` completes the active kernel step (~0.1s), saves `resume.state` + compacts `smart_history.db`, and exits cleanly. Re-running resumes the exact unfinished chunk immediately.
 
-### 3. Direct Native C++ Persistent Auto-Mode (Single Address)
+### 3. Direct Native C++ Persistent Auto-Mode (Without & With `--prefix`)
 ```bash
 ./RotorCuda-PRO -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 ```
-
-### 4. Multi-GPU Persistent Auto-Mode (2× GPUs Example)
 ```bash
-./RotorCuda-PRO -g --gpui 0,1 --gpux 96,256,96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+./RotorCuda-PRO -g --gpui 0 --gpux 96,256 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 1 --filter 2 --edge-skip 0.5 --prefix 8 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+
+### 4. Multi-GPU Persistent Auto-Mode & Zero-Barrier Async `--random` Mode
+```bash
+./RotorCuda-PRO -g --gpui 0,1 -m address --coin BTC -o Found.txt -a --range 400000000000000000:7fffffffffffffffff --batch 8 --filter 2 --edge-skip 0.5 --prefix 8 --history smart_history.db 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
+```
+```bash
+./RotorCuda-PRO -g --gpui 0,1 -m address --coin BTC -o Found.txt --random -r 50 --range 400000000000000000:7fffffffffffffffff --prefix 8 1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU
 ```
 
 ### 5. Multi-Address Mode with Sorted `.bin` File (`BinSort` + `-m addresses`)
