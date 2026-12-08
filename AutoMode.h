@@ -14,7 +14,8 @@ struct AutoModeConfig {
     std::string resumeFile = "resume.state";
     int addrPrefixLen = 0;       // --prefix N (0 = off; save addresses matching first N target chars)
     std::string prefixOutFile = "Prefix.txt"; // --prefix-out FILE
-    bool pureRandom = false;     // --random (continuous CSPRNG jumps inside Persistent Auto-Mode)
+    bool pureRandom = false;     // --random or -r N (continuous CSPRNG jumps inside Persistent Engine)
+    bool directRange = false;    // Direct exact-range scan (when neither -a nor --random/-r is passed)
 };
 
 class AutoMode {

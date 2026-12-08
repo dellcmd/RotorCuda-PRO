@@ -51,10 +51,16 @@ struct AutoModeUIInfo {
 	int addrPrefixRangesCount = 0;
 	std::string prefixOutFile = "Prefix.txt";
 	bool pureRandom = false;
+	bool directRange = false;
 	uint64_t rKeyBillion = 10;
 	std::string globalRangeStartHex;
 	std::string globalRangeEndHex;
 	int globalBits = 0;
+	int spanBits = 0;
+	double spanKeysD = 0.0;
+	std::string outputFile = "Found.txt";
+	std::string modeSummary;
+	int display = 1;
 	std::string effRangeStartHex;
 	std::string effRangeEndHex;
 	int varyingBits = 0;
@@ -86,9 +92,17 @@ public:
 	const std::string& GetAddrPrefixStr() const { return addrPrefixStr; }
 	int GetAddrPrefixRangesCount() const { return (int)addrPrefixRanges.size(); }
 	uint64_t GetPrefixFoundCount() const { return nbPrefixFound.load(std::memory_order_relaxed); }
+	uint64_t GetTargetCount() const { return targetCounter; }
+	uint64_t GetBloomBytes() const { return BLOOM_N; }
 	bool RunPersistentGPUAuto(
 		const std::vector<int>& gpuId,
 		const std::vector<int>& gridSize,
+		bool& should_exit,
+		const AutoModeUIInfo& uiInfo,
+		std::function<bool(std::string& startHex, std::string& endHex, std::string& prefixLabel, int& prefixCount, uint64_t& skippedWeak, double& globalProgressPct, bool& isResumed)> getNextBatch,
+		std::function<void(bool foundKey, double batchKeys, double batchSeconds)> onBatchDone);
+	bool RunPersistentCPUAuto(
+		int nbCPUThread,
 		bool& should_exit,
 		const AutoModeUIInfo& uiInfo,
 		std::function<bool(std::string& startHex, std::string& endHex, std::string& prefixLabel, int& prefixCount, uint64_t& skippedWeak, double& globalProgressPct, bool& isResumed)> getNextBatch,
@@ -162,6 +176,8 @@ private:
 	std::vector<PrefixRange> addrPrefixRanges;
 	std::atomic<uint64_t> nbPrefixFound{0};
 	std::string lastPrefixAddr;
+	std::string lastFoundAddr;
+	std::string lastFoundBlock;
 	uint32_t hash160Keccak[5];
 	uint32_t xpoint[8];
 	bool useSSE;

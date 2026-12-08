@@ -517,34 +517,48 @@ int AutoMode::run(int argc, char** argv,
                   const string& inputFile,
                   const AutoModeConfig& cfg)
 {
-    // 1. Resolve global range (use CLI --range if provided; for --random without --range use -n/-z or full 256-bit!)
+    // 1. Resolve global range across ALL modes (Auto -a, Random --random/-r, and Direct Scan)
     string rStartHex = globalRangeStart;
     string rEndHex   = globalRangeEnd;
-    bool hasExplicitRange = (!rStartHex.empty() && rStartHex != "0" && !rEndHex.empty() && rEndHex != "0");
+    bool hasExplicitRange = (!rEndHex.empty() && rEndHex != "0");
+    if (hasExplicitRange && (rStartHex.empty() || rStartHex == "0")) {
+        rStartHex = "1";
+    }
     if (!hasExplicitRange) {
-        if (cfg.pureRandom) {
-            if (next > 0 && next <= 256) {
-                Int lo((uint64_t)1);
-                if (next > 1) lo.ShiftL(next - 1);
-                int hiBits = (zet > next && zet <= 256) ? zet : next;
-                Int hi((uint64_t)1);
-                if (hiBits >= 256) {
-                    hi.SetBase16("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
-                } else {
-                    hi.ShiftL(hiBits);
-                    hi.SubOne();
-                }
-                rStartHex = lo.GetBase16();
-                rEndHex   = hi.GetBase16();
+        if (next > 0 && next <= 256) {
+            Int lo((uint64_t)1);
+            if (next > 1) lo.ShiftL(next - 1);
+            int hiBits = (zet > next && zet <= 256) ? zet : next;
+            Int hi((uint64_t)1);
+            if (hiBits >= 256) {
+                hi.SetBase16("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
             } else {
-                rStartHex = "0000000000000000000000000000000000000000000000000000000000000001";
-                rEndHex   = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140";
+                hi.ShiftL(hiBits);
+                hi.SubOne();
             }
+            rStartHex = lo.GetBase16();
+            rEndHex   = hi.GetBase16();
+        } else if (cfg.pureRandom || cfg.directRange) {
+            rStartHex = "0000000000000000000000000000000000000000000000000000000000000001";
+            rEndHex   = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140";
         } else {
             rStartHex = "400000000000000000";
             rEndHex   = "7fffffffffffffffff";
         }
     }
+
+    Int sChk, eChk;
+    sChk.SetBase16(rStartHex.c_str());
+    eChk.SetBase16(rEndHex.c_str());
+    if (sChk.IsZero()) {
+        sChk.SetInt32(1);
+        rStartHex = sChk.GetBase16();
+    }
+    if (sChk.IsGreater(&eChk)) {
+        printf("\n  Error: Range start (%s) must be <= range end (%s).\n", rStartHex.c_str(), rEndHex.c_str());
+        return -1;
+    }
+
     // Lowercase and ensure equal hex length
     transform(rStartHex.begin(), rStartHex.end(), rStartHex.begin(), ::tolower);
     transform(rEndHex.begin(), rEndHex.end(), rEndHex.begin(), ::tolower);
@@ -552,39 +566,53 @@ int AutoMode::run(int argc, char** argv,
     if (rStartHex.size() < fullHexLen) rStartHex = string(fullHexLen - rStartHex.size(), '0') + rStartHex;
     if (rEndHex.size() < fullHexLen)   rEndHex   = string(fullHexLen - rEndHex.size(), '0') + rEndHex;
 
-    // 2. Determine prefix length (CLI > auto-detect from existing smart_history.db > sensible default)
-    int prefixLen = cfg.prefixLen;
-    if (prefixLen <= 0) {
-        int histLen = cfg.pureRandom ? 0 : detect_history_prefix_len(cfg.historyFile);
-        if (histLen > 0 && histLen < (int)fullHexLen && histLen <= 15) {
-            prefixLen = histLen;
-        } else {
-            // Default: keep suffix around 9 hex digits (2^36 = 68.7B keys per prefix) for large ranges
-            prefixLen = (fullHexLen > 9) ? (int)(fullHexLen - 9) : max(1, (int)fullHexLen - 6);
+    const bool useSmartAuto = (!cfg.pureRandom && !cfg.directRange);
+
+    // 2. Determine prefix length (only used in Smart Auto-Mode)
+    int prefixLen = 1;
+    int suffixLen = (fullHexLen > 1) ? (int)(fullHexLen - 1) : 0;
+    string suffixStart, suffixEnd;
+    unsigned long long globalMin = 0, globalMax = 0;
+
+    if (useSmartAuto) {
+        prefixLen = cfg.prefixLen;
+        if (prefixLen <= 0) {
+            int histLen = detect_history_prefix_len(cfg.historyFile);
+            if (histLen > 0 && histLen < (int)fullHexLen && histLen <= 15) {
+                prefixLen = histLen;
+            } else {
+                // Default: keep suffix around 9 hex digits (2^36 = 68.7B keys per prefix) for large ranges
+                prefixLen = (fullHexLen > 9) ? (int)(fullHexLen - 9) : max(1, (int)fullHexLen - 6);
+            }
         }
+        if (prefixLen >= (int)fullHexLen) prefixLen = max(1, (int)fullHexLen - 1);
+        if (prefixLen > 15) prefixLen = 15; // fits safely in uint64_t
+
+        suffixLen = (int)fullHexLen - prefixLen;
+        suffixStart.assign((size_t)max(0, suffixLen), '0');
+        suffixEnd.assign((size_t)max(0, suffixLen), 'f');
+
+        globalMin = hex_to_u64(rStartHex.substr(0, (size_t)prefixLen));
+        globalMax = hex_to_u64(rEndHex.substr(0, (size_t)prefixLen));
     }
-    if (prefixLen >= (int)fullHexLen) prefixLen = (int)fullHexLen - 1;
-    if (prefixLen > 15) prefixLen = 15; // fits safely in uint64_t
 
-    int suffixLen = (int)fullHexLen - prefixLen;
-    string suffixStart(suffixLen, '0');
-    string suffixEnd(suffixLen, 'f');
+    bool interactiveDash = (display > 0) && Rotor::InitConsoleUI();
 
-    unsigned long long globalMin = hex_to_u64(rStartHex.substr(0, prefixLen));
-    unsigned long long globalMax = hex_to_u64(rEndHex.substr(0, prefixLen));
-
-    bool interactiveDash = useGpu && Rotor::InitConsoleUI();
-
-    if (!interactiveDash) {
+    if (!interactiveDash && display > 0) {
         printf("\n==============================================================================\n");
         if (cfg.pureRandom) {
-            printf("  Rotor-Cuda PRO - Persistent GPU Random Mode (CSPRNG Jumps)\n");
+            printf("  Rotor-Cuda PRO - Persistent Random Mode (CSPRNG Jumps)\n");
             printf("==============================================================================\n");
             printf("  [*] Search Range  : %s -> %s\n", rStartHex.c_str(), rEndHex.c_str());
             printf("  [*] Random Jump   : Every %llu billion keys (CSPRNG parallel anchors)\n",
                    (unsigned long long)(rKey > 0 ? rKey : 10ULL));
+        } else if (cfg.directRange) {
+            printf("  Rotor-Cuda PRO - Direct Exact-Range Scan\n");
+            printf("==============================================================================\n");
+            printf("  [*] Search Range  : %s -> %s\n", rStartHex.c_str(), rEndHex.c_str());
+            printf("  [*] Output File   : %s\n", outputFile.c_str());
         } else {
-            printf("  Rotor-Cuda PRO - Persistent GPU Auto-Mode (Zero-Restart + Smart Filter)\n");
+            printf("  Rotor-Cuda PRO - Persistent Auto-Mode (Zero-Restart + Smart Filter)\n");
             printf("==============================================================================\n");
             printf("  [*] Global Range  : %s -> %s (%zu hex chars)\n", rStartHex.c_str(), rEndHex.c_str(), fullHexLen);
             printf("  [*] Prefix/Suffix : %d hex prefix + %d hex suffix (2^%d keys/prefix)\n",
@@ -600,16 +628,41 @@ int AutoMode::run(int argc, char** argv,
         printf("==============================================================================\n");
     }
 
-    // Check existing found files before starting
-    for (const auto& fn : FOUND_FILES) {
-        if (file_exists(fn)) {
-            printf("\n[!!!] STOPPING: Found file already exists (%s).\n", fn.c_str());
+    // In Smart Auto-Mode, check existing target output file before starting (supports custom -o files cleanly!)
+    auto isDefaultFoundName = [](const string& outFn) -> bool {
+        for (const auto& fn : FOUND_FILES) {
+            if (outFn == fn) return true;
+        }
+        return false;
+    };
+    auto targetFoundFileExists = [&](std::string* matchedOut = nullptr) -> bool {
+        if (!useSmartAuto) return false;
+        if (isDefaultFoundName(outputFile)) {
+            for (const auto& fn : FOUND_FILES) {
+                if (file_exists(fn)) {
+                    if (matchedOut) *matchedOut = fn;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!outputFile.empty() && file_exists(outputFile)) {
+            if (matchedOut) *matchedOut = outputFile;
+            return true;
+        }
+        return false;
+    };
+
+    {
+        std::string existingFn;
+        if (targetFoundFileExists(&existingFn)) {
+            printf("\n[!!!] STOPPING: Found file already exists (%s).\n", existingFn.c_str());
             return 0;
         }
     }
 
     unique_ptr<SmartHistoryManager> history;
-    if (!cfg.pureRandom) {
+    if (useSmartAuto) {
         history.reset(new SmartHistoryManager(cfg.historyFile, prefixLen, globalMin, globalMax, cfg.edgeSkipPct, cfg.filterLevel, interactiveDash));
     }
     ResumeManager resume(cfg.resumeFile);
@@ -620,16 +673,27 @@ int AutoMode::run(int argc, char** argv,
     unsigned long long resumeTailEnd = 0;
     bool hasResumeTail = false;
     bool hasActiveBatch = false;
+    bool directBatchIssued = false;
 
     auto getNextBatch = [&](string& outStartHex, string& outEndHex, string& outPrefixLabel,
                             int& outPrefixCount, uint64_t& outSkippedWeak,
                             double& outGlobalPct, bool& outIsResumed) -> bool {
         if (should_exit) return false;
-        for (const auto& fn : FOUND_FILES) {
-            if (file_exists(fn)) {
-                return false;
-            }
+        if (targetFoundFileExists()) return false;
+
+        if (cfg.directRange) {
+            if (directBatchIssued) return false;
+            directBatchIssued = true;
+            outStartHex = rStartHex;
+            outEndHex   = rEndHex;
+            outPrefixLabel = "Direct Range";
+            outPrefixCount = 1;
+            outSkippedWeak = 0;
+            outGlobalPct = 0.0;
+            outIsResumed = false;
+            return true;
         }
+
         if (cfg.pureRandom || !history) {
             outStartHex = rStartHex;
             outEndHex   = rEndHex;
@@ -691,7 +755,7 @@ int AutoMode::run(int argc, char** argv,
     };
 
     auto onBatchDone = [&](bool foundKey, double /*batchKeys*/, double /*batchSeconds*/) {
-        if (cfg.pureRandom || !history) return;
+        if (!useSmartAuto || !history) return;
         if (!hasActiveBatch) return;
         if (foundKey) {
             resume.removeFile();
@@ -708,12 +772,12 @@ int AutoMode::run(int argc, char** argv,
         hasActiveBatch = false;
     };
 
-    // Suppress stray constructor/prefix startup prints when the unified interactive GPU dashboard is active
+    // Suppress stray constructor/prefix startup prints when the unified interactive dashboard is active
     if (interactiveDash) {
         gAutoDashboardActive = true;
     }
 
-    // Instantiate Rotor ONCE and keep GPUEngine alive across all batches!
+    // Instantiate Rotor ONCE and keep engine alive across all batches!
     Rotor* v = nullptr;
     if (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_SX) {
         v = new Rotor(hashORxpoint, compMode, searchMode, coinType, useGpu, outputFile, useSSE,
@@ -747,6 +811,17 @@ int AutoMode::run(int argc, char** argv,
     }
     Int gEndInt;
     gEndInt.SetBase16(rEndHex.c_str());
+    Int gDiffInt(&eChk);
+    gDiffInt.Sub(&sChk);
+    int spanBits = gDiffInt.GetBitLength();
+    if (spanBits <= 0) spanBits = 1;
+    Int gCountInt(&gDiffInt);
+    gCountInt.AddOne();
+
+    std::string modeSummary = (coinType == COIN_ETH)
+        ? std::string("ETH Uncompressed")
+        : (compMode == SEARCH_COMPRESSED ? std::string("BTC Compressed")
+           : (compMode == SEARCH_UNCOMPRESSED ? std::string("BTC Uncompressed") : std::string("BTC Comp+Uncomp")));
 
     AutoModeUIInfo uiInfo;
     if (searchMode == (int)SEARCH_MODE_SA) {
@@ -754,7 +829,13 @@ int AutoMode::run(int argc, char** argv,
     } else if (searchMode == (int)SEARCH_MODE_SX) {
         uiInfo.targetLabel = "XPoint: " + targetAddress;
     } else {
-        uiInfo.targetLabel = string("Multi-Target (") + inputFile + ")";
+        char mbuf[256];
+        const char* kind = (searchMode == (int)SEARCH_MODE_MX) ? "XPoints"
+                         : ((coinType == COIN_ETH) ? "ETH addrs" : "BTC addrs");
+        double bloomMB = (double)v->GetBloomBytes() / (1024.0 * 1024.0);
+        snprintf(mbuf, sizeof(mbuf), "%s   (%llu %s | Bloom %.2f MB)",
+                 inputFile.c_str(), (unsigned long long)v->GetTargetCount(), kind, bloomMB);
+        uiInfo.targetLabel = mbuf;
     }
     uiInfo.filterLevel = cfg.filterLevel;
     uiInfo.edgeSkipPct = cfg.edgeSkipPct;
@@ -768,10 +849,16 @@ int AutoMode::run(int argc, char** argv,
     uiInfo.addrPrefixRangesCount = v->GetAddrPrefixRangesCount();
     uiInfo.prefixOutFile = cfg.prefixOutFile;
     uiInfo.pureRandom = cfg.pureRandom;
+    uiInfo.directRange = cfg.directRange;
     uiInfo.rKeyBillion = (rKey > 0) ? rKey : 10ULL;
     uiInfo.globalRangeStartHex = rStartHex;
     uiInfo.globalRangeEndHex = rEndHex;
     uiInfo.globalBits = gEndInt.GetBitLength();
+    uiInfo.spanBits = spanBits;
+    uiInfo.spanKeysD = gCountInt.ToDouble();
+    uiInfo.outputFile = outputFile.empty() ? "Found.txt" : outputFile;
+    uiInfo.modeSummary = modeSummary;
+    uiInfo.display = display;
     uiInfo.startTimeStr = startTsStr;
     if (history) {
         uiInfo.effRangeStartHex = history->get_eff_min_hex();
@@ -790,37 +877,23 @@ int AutoMode::run(int argc, char** argv,
         v->RunPersistentGPUAuto(gpuId, gridSize, should_exit, uiInfo, getNextBatch, onBatchDone);
         gAutoDashboardActive = false;
     } else {
-        // CPU fallback loop
-        string sHex, eHex, pLabel;
-        int pCnt = 0;
-        uint64_t skipW = 0;
-        double gPct = 0.0;
-        bool isRes = false;
-        while (!should_exit && getNextBatch(sHex, eHex, pLabel, pCnt, skipW, gPct, isRes)) {
-            Rotor* cpuR = (searchMode == (int)SEARCH_MODE_SA || searchMode == (int)SEARCH_MODE_SX)
-                ? new Rotor(hashORxpoint, compMode, searchMode, coinType, false, outputFile, useSSE,
-                            maxFound, rKey, nbit2, next, zet, display, sHex, eHex, should_exit)
-                : new Rotor(inputFile, compMode, searchMode, coinType, false, outputFile, useSSE,
-                            maxFound, rKey, nbit2, next, zet, display, sHex, eHex, should_exit);
-            if (cfg.addrPrefixLen > 0 && searchMode == (int)SEARCH_MODE_SA) {
-                string fullAddr = (coinType == COIN_ETH) ? ("0x" + targetAddress) : targetAddress;
-                cpuR->ConfigureAddressPrefix(fullAddr, cfg.addrPrefixLen, cfg.prefixOutFile);
-            }
-            cpuR->Search(nbCPUThread, gpuId, gridSize, should_exit);
-            delete cpuR;
-            bool found = false;
-            for (const auto& fn : FOUND_FILES) if (file_exists(fn)) found = true;
-            if (!should_exit || found) onBatchDone(found, 0, 0);
-            if (found) break;
-        }
+        int cpuTh = (nbCPUThread > 0) ? nbCPUThread : std::max(1, Timer::getCoreNumber());
+        v->RunPersistentCPUAuto(cpuTh, should_exit, uiInfo, getNextBatch, onBatchDone);
+        gAutoDashboardActive = false;
     }
 
     delete v;
-    if (!cfg.pureRandom && history) {
+    if (display > 0) {
+        if (useSmartAuto && history) {
+            history->compact_save();
+            printf("\n[*] AutoMode exited cleanly. History safely persisted.\n");
+        } else if (cfg.pureRandom) {
+            printf("\n[*] Random Mode exited cleanly.\n");
+        } else {
+            printf("\n[*] Direct Range Scan exited cleanly.\n");
+        }
+    } else if (useSmartAuto && history) {
         history->compact_save();
-        printf("\n[*] AutoMode exited cleanly. History safely persisted.\n");
-    } else {
-        printf("\n[*] Random Mode exited cleanly.\n");
     }
     return 0;
 }

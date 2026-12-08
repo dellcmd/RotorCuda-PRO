@@ -14,7 +14,7 @@
 #include <unistd.h>
 #endif
 
-#define RELEASE "PRO v2.0.6 (RotorCuda-PRO)"
+#define RELEASE "PRO v2.0.7 (RotorCuda-PRO)"
 
 using namespace std;
 bool should_exit = false;
@@ -607,13 +607,21 @@ int main(int argc, char** argv)
 			printf("  Error: --prefix N must be between 4 and %d for this target address.\n", maxAllowed);
 			return -1;
 		}
-		if (gpuEnable && coinType == COIN_BTC && autoCfg.addrPrefixLen < 6) {
+		if (gpuEnable && coinType == COIN_BTC && autoCfg.addrPrefixLen < 6 && display == 0) {
 			printf("  [!] Warning: --prefix %d on GPU matches very frequently and may grow %s rapidly (6+ recommended).\n",
 				autoCfg.addrPrefixLen, autoCfg.prefixOutFile.c_str());
 		}
 	}
 
-	if (autoMode) {
+	// Unify ALL search commands (Auto -a, Random --random/-r, and Direct Range GPU/CPU) onto the Persistent Colored UI Engine!
+	if (rKey > 0) {
+		autoCfg.pureRandom = true;
+	}
+	if (!autoMode && !autoCfg.pureRandom) {
+		autoCfg.directRange = true;
+	}
+
+	{
 #ifdef WIN64
 		SetConsoleCtrlHandler(CtrlHandler, TRUE);
 #else
@@ -621,8 +629,9 @@ int main(int argc, char** argv)
 		signal(SIGTERM, CtrlHandler);
 		signal(SIGUSR1, ThermalPauseHandler);
 #endif
+		std::string targetArg = (searchMode == (int)SEARCH_MODE_SX) ? xpoint : address;
 		int ret = AutoMode::run(argc, argv,
-			address, hashORxpoint,
+			targetArg, hashORxpoint,
 			compMode, searchMode, coinType, gpuEnable, outputFile, useSSE,
 			maxFound, rKey, nbit2, next, zet, display,
 			rangeStart.GetBase16(), rangeEnd.GetBase16(),
